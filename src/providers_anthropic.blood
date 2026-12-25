@@ -1,0 +1,205 @@
+namespace aiconnect.anthropic
+
+pub const ANTHROPIC_VERSION: str = "2023-06-01"
+
+pub fn messages_endpoint(base_url: str) -> str {
+    let url = base_url.trim()
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    if url.ends_with("/messages") { return url }
+    if url.ends_with("/v1") { return "${url}/messages" }
+    "${url}/v1/messages"
+}
+
+pub fn encode_request(model: str, req: aiconnect.GenerateRequest, stream: bool) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("{\"model\":")
+    out.push_str(aiconnect.json.quote(model))
+    let max_tok = req.max_tokens ?? 2048u64
+    out.push_str(",\"max_tokens\":$max_tok")
+    if stream { out.push_str(",\"stream\":true") }
+    if !req.system.trim().is_empty() {
+        out.push_str(",\"system\":")
+        out.push_str(aiconnect.json.quote(req.system))
+    }
+    if req.temperature is .Some(t) {
+        out.push_str(",\"temperature\":$t")
+    }
+    out.push_str(",\"messages\":[")
+    let first = true
+    for i in 0..req.messages.len() {
+        let m = req.messages[i]
+        if m.role == .System { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        let role_str = if m.role == .Assistant { "assistant" } else { "user" }
+        out.push_str("{\"role\":")
+        out.push_str(aiconnect.json.quote(role_str))
+        out.push_str(",\"content\":")
+        if m.role == .Tool {
+            out.push_str("[{\"type\":\"tool_result\",\"tool_use_id\":")
+            out.push_str(aiconnect.json.quote(m.tool_call_id))
+            out.push_str(",\"content\":")
+            out.push_str(aiconnect.json.quote(m.content))
+            out.push_str("}]")
+        } else {
+            out.push_str(aiconnect.json.quote(m.content))
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if !req.tools.is_empty() {
+        out.push_str(",\"tools\":[")
+        for i in 0..req.tools.len() {
+            if i > 0 { out.push_byte(',') }
+            let td = req.tools[i]
+            out.push_str("{\"name\":")
+            out.push_str(aiconnect.json.quote(td.name))
+            out.push_str(",\"description\":")
+            out.push_str(aiconnect.json.quote(td.description))
+            out.push_str(",\"input_schema\":")
+            out.push_str(if td.parameters_json.trim().is_empty() { "{}" } else { td.parameters_json })
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    out.finish()
+}
+
+pub fn decode_response(raw_body: str, fallback_model: str) -> Result<aiconnect.GenerateResponse, aiconnect.AiError> {
+    let val = match aiconnect.json.parse(raw_body) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(.InvalidResponse { message: "invalid anthropic json: $msg", raw: raw_body.clone() })
+    }
+    let model = val.get("model").and_then({ move x => x.as_str() }) ?? fallback_model.clone()
+    let stop = val.get("stop_reason").and_then({ move x => x.as_str() }) ?? ""
+    let usage = match val.get("usage") {
+        .Some(u) => {
+            let inp = u.get("input_tokens").and_then({ move x => x.as_u64() }) ?? 0
+            let out = u.get("output_tokens").and_then({ move x => x.as_u64() }) ?? 0
+            aiconnect.Usage { input_tokens: inp, output_tokens: out, total_tokens: inp + out }
+        }
+        .None => aiconnect.Usage {}
+    }
+    let content = val.get("content").map({ move x => x.as_arr() }) ?? []
+    let text_buf = std.text.Builder.new()
+    let reasoning_buf = std.text.Builder.new()
+    let tool_calls: Vec<aiconnect.ToolCall> = []
+    for i in 0..content.len() {
+        let block = content[i]
+        let btype = block.get("type").and_then({ move x => x.as_str() }) ?? ""
+        match btype {
+            "text" => {
+                if block.get("text").and_then({ move x => x.as_str() }) is .Some(t) {
+                    text_buf.push_str(t)
+                }
+            }
+            "thinking" => {
+                if block.get("thinking").and_then({ move x => x.as_str() }) is .Some(t) {
+                    reasoning_buf.push_str(t)
+                }
+            }
+            "tool_use" => {
+                let id = block.get("id").and_then({ move x => x.as_str() }) ?? ""
+                let name = block.get("name").and_then({ move x => x.as_str() }) ?? ""
+                let args = match block.get("input") {
+                    .Some(inp) => json_val_to_str(inp)
+                    .None => "{}"
+                }
+                tool_calls.push(aiconnect.ToolCall { id, name, arguments_json: args })
+            }
+            _ => ()
+        }
+    }
+    .Ok(aiconnect.GenerateResponse {
+        text: text_buf.finish(),
+        reasoning: reasoning_buf.finish(),
+        tool_calls,
+        usage,
+        finish_reason: aiconnect.FinishReason.from_str(stop),
+        model,
+        provider: "anthropic",
+        attempts: 1,
+        raw_body: raw_body.clone(),
+    })
+}
+
+pub fn decode_sse_stream(raw_sse: str) -> Vec<aiconnect.StreamEvent> {
+    let frames = aiconnect.sse.parse_sse_frames(raw_sse)
+    let events: Vec<aiconnect.StreamEvent> = []
+    for i in 0..frames.len() {
+        let f = frames[i]
+        let data = f.data.trim()
+        if data.is_empty() { continue }
+        let val = match aiconnect.json.parse(data) {
+            .Ok(v) => v
+            .Err(msg) => { events.push(.Error("invalid anthropic sse json: $msg")); continue }
+        }
+        let etype = if !f.event.is_empty() { f.event } else { val.get("type").and_then({ move x => x.as_str() }) ?? "" }
+        match etype {
+            "content_block_delta" => {
+                if val.get("delta") is .Some(d) {
+                    let dtype = d.get("type").and_then({ move x => x.as_str() }) ?? ""
+                    if dtype == "text_delta" {
+                        if d.get("text").and_then({ move x => x.as_str() }) is .Some(t) {
+                            events.push(.TextDelta(t))
+                        }
+                    } else if dtype == "thinking_delta" {
+                        if d.get("thinking").and_then({ move x => x.as_str() }) is .Some(t) {
+                            events.push(.ReasoningDelta(t))
+                        }
+                    } else if dtype == "input_json_delta" {
+                        if d.get("partial_json").and_then({ move x => x.as_str() }) is .Some(pj) {
+                            let idx = val.get("index").and_then({ move x => x.as_u64() }) ?? 0
+                            events.push(.ToolCallDelta { index: idx, id: "", name: "", arguments_delta: pj })
+                        }
+                    }
+                }
+            }
+            "message_delta" => {
+                if val.get("delta") is .Some(d) {
+                    if d.get("stop_reason").and_then({ move x => x.as_str() }) is .Some(sr) {
+                        events.push(.Done(aiconnect.FinishReason.from_str(sr)))
+                    }
+                }
+            }
+            "message_stop" => events.push(.Done(.Stop))
+            _ => ()
+        }
+    }
+    events
+}
+
+priv fn json_val_to_str(v: aiconnect.json.JsonVal) -> str {
+    let out = std.text.Builder.new()
+    write_val(v, mut out)
+    out.finish()
+}
+
+priv fn write_val(v: aiconnect.json.JsonVal, mut out: std.text.Builder) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => out.push_str("$n")
+        .Num(f) => out.push_str("$f")
+        .Str(s) => out.push_str(aiconnect.json.quote(s))
+        .Arr(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write_val(items[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Obj(fields) => {
+            out.push_byte('{')
+            for i in 0..fields.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str(aiconnect.json.quote(fields[i].0))
+                out.push_byte(':')
+                write_val(fields[i].1, mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}

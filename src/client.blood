@@ -1,0 +1,358 @@
+namespace aiconnect
+
+/// Resolve an API key or base URL from the environment for the given provider.
+pub fn env_value_for(provider: ProviderKind) -> Option<str> needs { std.sys.Env } {
+    let var_name = ProviderKind.env_key_name(provider)
+    match std.sys.Env.var(var_name) {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim().clone())
+        _ => .None
+    }
+}
+
+/// Execute a non-streaming completion against any supported provider with retry/backoff.
+pub fn generate_text(
+    cfg: ClientConfig,
+    req: GenerateRequest,
+) -> GenerateResponse needs { http.Client } fails { AiError } {
+    let model = if !req.model_override.trim().is_empty() {
+        req.model_override.trim().clone()
+    } else {
+        cfg.model.trim().clone()
+    }
+    if model.is_empty() {
+        fail AiError.MissingConfig { message: "model is required" }
+    }
+    let base = ClientConfig.effective_base_url(cfg)
+    let (url, body) = match cfg.provider {
+        .OpenAI | .OpenRouter | .Compat => (
+            aiconnect.openai.chat_endpoint(base),
+            aiconnect.openai.encode_request(model, req, false),
+        )
+        .Anthropic => (
+            aiconnect.anthropic.messages_endpoint(base),
+            aiconnect.anthropic.encode_request(model, req, false),
+        )
+        .Google => (
+            aiconnect.google.generate_endpoint(base, model, false),
+            aiconnect.google.encode_request(req),
+        )
+        .Ollama => (
+            aiconnect.ollama.chat_endpoint(base),
+            aiconnect.ollama.encode_request(model, req, false),
+        )
+    }
+    let (raw_body, attempts) = post_json_with_retry(
+        url,
+        body,
+        cfg.provider,
+        cfg.api_key,
+        cfg.default_headers,
+        cfg.timeout_ms,
+        cfg.max_retries,
+        cfg.retry_base_ms,
+        cfg.max_retry_ms,
+        false,
+    )?
+    let parsed = match cfg.provider {
+        .OpenAI | .OpenRouter | .Compat => aiconnect.openai.decode_response(raw_body, model, ProviderKind.as_str(cfg.provider))
+        .Anthropic => aiconnect.anthropic.decode_response(raw_body, model)
+        .Google => aiconnect.google.decode_response(raw_body, model)
+        .Ollama => aiconnect.ollama.decode_response(raw_body, model)
+    }
+    match parsed {
+        .Ok(r) => {
+            r.attempts = attempts
+            move r
+        }
+        .Err(err) => fail err
+    }
+}
+
+/// Request streaming text completion and decode the SSE/NDJSON response into `StreamEvent`s.
+pub fn stream_text(
+    cfg: ClientConfig,
+    req: GenerateRequest,
+) -> Vec<StreamEvent> needs { http.Client } fails { AiError } {
+    let model = if !req.model_override.trim().is_empty() {
+        req.model_override.trim().clone()
+    } else {
+        cfg.model.trim().clone()
+    }
+    if model.is_empty() {
+        fail AiError.MissingConfig { message: "model is required" }
+    }
+    let base = ClientConfig.effective_base_url(cfg)
+    let (url, body) = match cfg.provider {
+        .OpenAI | .OpenRouter | .Compat => (
+            aiconnect.openai.chat_endpoint(base),
+            aiconnect.openai.encode_request(model, req, true),
+        )
+        .Anthropic => (
+            aiconnect.anthropic.messages_endpoint(base),
+            aiconnect.anthropic.encode_request(model, req, true),
+        )
+        .Google => (
+            aiconnect.google.generate_endpoint(base, model, true),
+            aiconnect.google.encode_request(req),
+        )
+        .Ollama => (
+            aiconnect.ollama.chat_endpoint(base),
+            aiconnect.ollama.encode_request(model, req, true),
+        )
+    }
+    let (raw_body, _) = post_json_with_retry(
+        url,
+        body,
+        cfg.provider,
+        cfg.api_key,
+        cfg.default_headers,
+        cfg.timeout_ms,
+        cfg.max_retries,
+        cfg.retry_base_ms,
+        cfg.max_retry_ms,
+        true,
+    )?
+    match cfg.provider {
+        .OpenAI | .OpenRouter | .Compat => aiconnect.openai.decode_sse_stream(raw_body)
+        .Anthropic => aiconnect.anthropic.decode_sse_stream(raw_body)
+        .Google => aiconnect.google.decode_sse_stream(raw_body)
+        .Ollama => aiconnect.ollama.decode_ndjson_stream(raw_body)
+    }
+}
+
+/// Generate a typed JSON object with markdown fence stripping and automatic 1-shot repair retry.
+pub fn generate_object<T: std.Json>(
+    cfg: ClientConfig,
+    move req: GenerateRequest,
+    repair_prompt: str,
+) -> (T, GenerateResponse) needs { http.Client } fails { AiError } {
+    req.json_mode = true
+    let resp = generate_text(cfg, req)?
+    let candidate = aiconnect.json.extract_json_payload(resp.text)
+    match try std.json.decode<T>(candidate) {
+        .Ok(obj) => return (move obj, move resp)
+        .Err(_) => ()
+    }
+    // Automatic 1-shot repair retry asking the model to fix malformed JSON.
+    let repair_req = GenerateRequest {
+        system: req.system.clone(),
+        messages: [
+            Message.user(if !req.messages.is_empty() { req.messages[req.messages.len() - 1].content.clone() } else { "" }),
+            Message.assistant(resp.text.clone()),
+            Message.user(if repair_prompt.trim().is_empty() {
+                "Corrija a resposta anterior e devolva SOMENTE um objeto JSON válido, sem texto extra e sem cercas de código."
+            } else {
+                repair_prompt.clone()
+            }),
+        ],
+        temperature: req.temperature,
+        max_tokens: req.max_tokens,
+        json_mode: true,
+        reasoning_effort: req.reasoning_effort.clone(),
+        model_override: req.model_override.clone(),
+    }
+    let repaired = generate_text(cfg, repair_req)?
+    let repaired_payload = aiconnect.json.extract_json_payload(repaired.text)
+    match try std.json.decode<T>(repaired_payload) {
+        .Ok(obj) => {
+            let out_resp = move repaired
+            out_resp.attempts = resp.attempts + out_resp.attempts
+            (move obj, move out_resp)
+        }
+        .Err(_) => fail AiError.DecodeFailed {
+            message: "failed to decode structured json after repair retry",
+            raw: repaired.text,
+        }
+    }
+}
+
+/// Run semantic decision triage with optional fallback provider.
+pub fn decide(
+    primary: DecisionConfig,
+    fallback: Option<DecisionConfig>,
+    state_json: str,
+    questions: Vec<DecisionQuestion>,
+) -> DecisionResult needs { http.Client } fails { AiError } {
+    match try call_decision_once(primary, state_json, questions) {
+        .Ok(res) => return res
+        .Err(primary_err) => {
+            if fallback is .Some(fb) {
+                let res = call_decision_once(fb, state_json, questions)?
+                res.used_fallback = true
+                return res
+            }
+            fail primary_err
+        }
+    }
+}
+
+priv fn call_decision_once(
+    cfg: DecisionConfig,
+    state_json: str,
+    questions: Vec<DecisionQuestion>,
+) -> DecisionResult needs { http.Client } fails { AiError } {
+    if cfg.base_url.trim().is_empty() {
+        fail AiError.MissingConfig { message: "decision base_url is required" }
+    }
+    let model = if cfg.model.trim().is_empty() { aiconnect.decision.default_model(cfg.protocol) } else { cfg.model.trim().clone() }
+    let url = aiconnect.decision.endpoint_for(cfg.base_url, cfg.protocol)
+    let body = aiconnect.decision.encode_request(cfg, state_json, questions)
+    let provider_hint = match cfg.protocol {
+        .GeminiDecisions => if cfg.base_url.starts_with("http") { ProviderKind.Google } else { ProviderKind.Compat }
+        _ => ProviderKind.OpenAI
+    }
+    let (raw_body, attempts) = post_json_with_retry(
+        url,
+        body,
+        provider_hint,
+        cfg.api_key,
+        [],
+        cfg.timeout_ms,
+        cfg.max_retries,
+        700,
+        cfg.max_retry_ms,
+        false,
+    )?
+    match aiconnect.decision.decode_response(cfg.protocol, raw_body, questions, model) {
+        .Ok(res) => {
+            let out = move res
+            out.attempts = attempts
+            out
+        }
+        .Err(err) => fail err
+    }
+}
+
+priv fn build_request(
+    url: str,
+    body: str,
+    provider: ProviderKind,
+    api_key: str,
+    extra_headers: Vec<(str, str)>,
+    timeout_ms: u64,
+    accept_sse: bool,
+) -> http.ClientRequest fails { AiError } {
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: std.num.min(10_000u64, if timeout_ms > 0 { timeout_ms } else { 10_000u64 }),
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        })
+    if accept_sse {
+        req = try { req.with_header("Accept", "text/event-stream")? } catch {
+            _ => fail AiError.MissingConfig { message: "invalid Accept header" }
+        }
+    }
+    let key = api_key.trim()
+    if !key.is_empty() {
+        req = match provider {
+            .Anthropic => {
+                let r1 = try { req.with_header("x-api-key", key)? } catch {
+                    _ => fail AiError.MissingConfig { message: "invalid x-api-key header" }
+                }
+                try { r1.with_header("anthropic-version", aiconnect.anthropic.ANTHROPIC_VERSION)? } catch {
+                    _ => fail AiError.MissingConfig { message: "invalid anthropic-version header" }
+                }
+            }
+            .Google => {
+                try { req.with_header("x-goog-api-key", key)? } catch {
+                    _ => fail AiError.MissingConfig { message: "invalid x-goog-api-key header" }
+                }
+            }
+            _ => {
+                try { req.with_bearer(key)? } catch {
+                    _ => fail AiError.MissingConfig { message: "invalid bearer token header" }
+                }
+            }
+        }
+    } else if provider == .Anthropic {
+        req = try { req.with_header("anthropic-version", aiconnect.anthropic.ANTHROPIC_VERSION)? } catch {
+            _ => fail AiError.MissingConfig { message: "invalid anthropic-version header" }
+        }
+    }
+    for i in 0..extra_headers.len() {
+        let (k, v) = extra_headers[i]
+        req = try { req.with_header(k, v)? } catch {
+            _ => fail AiError.MissingConfig { message: "invalid header: $k" }
+        }
+    }
+    move req
+}
+
+priv fn post_json_with_retry(
+    url: str,
+    body: str,
+    provider: ProviderKind,
+    api_key: str,
+    extra_headers: Vec<(str, str)>,
+    timeout_ms: u64,
+    max_retries: u64,
+    retry_base_ms: u64,
+    max_retry_ms: u64,
+    accept_sse: bool,
+) -> (str, u64) needs { http.Client } fails { AiError } {
+    let attempt: u64 = 0
+    loop {
+        let req = build_request(url, body, provider, api_key, extra_headers, timeout_ms, accept_sse)?
+        let res = try http.Client.execute(req)
+        match res {
+            .Ok(resp) => {
+                let text = try { resp.text()? } catch {
+                    _ => fail AiError.Transport { message: "failed to decode response body as utf-8", retryable: false }
+                }
+                if resp.status >= 200 && resp.status < 300 {
+                    return (text, attempt + 1)
+                }
+                let err_msg = extract_error_message(text, resp.status)
+                let retryable = aiconnect.retry.is_retryable_status(resp.status)
+                    || (resp.status >= 500 && aiconnect.retry.is_capacity_message(err_msg))
+                let retry_after = aiconnect.retry.parse_retry_after_ms(resp.header("retry-after"), max_retry_ms)
+                if retryable && attempt < max_retries {
+                    let _ = aiconnect.retry.backoff_ms(attempt, retry_base_ms, max_retry_ms, retry_after)
+                    attempt += 1
+                    continue
+                }
+                fail AiError.Http {
+                    status: resp.status,
+                    message: err_msg,
+                    retryable,
+                    retry_after_ms: retry_after,
+                }
+            }
+            .Err(ce) => {
+                let retryable = match ce {
+                    .Request { kind, .. } => match kind {
+                        .Timeout { .. } | .Connect { .. } | .Transport { .. } => true
+                        _ => false
+                    }
+                    _ => false
+                }
+                if retryable && attempt < max_retries {
+                    attempt += 1
+                    continue
+                }
+                fail AiError.Transport {
+                    message: "http transport error",
+                    retryable,
+                }
+            }
+        }
+    }
+}
+
+priv fn extract_error_message(body: str, status: u16) -> str {
+    match aiconnect.json.parse(body) {
+        .Ok(val) => {
+            if val.get("error").and_then({ move e => e.get("message").and_then({ move x => x.as_str() }) }) is .Some(m) {
+                return m
+            }
+            if val.get("message").and_then({ move x => x.as_str() }) is .Some(m) {
+                return m
+            }
+            val.get("detail").and_then({ move x => x.as_str() }) ?? "HTTP $status"
+        }
+        .Err(_) => if body.trim().is_empty() { "HTTP $status" } else { body.trim()[0..std.num.min(body.trim().len(), 160u64)].clone() }
+    }
+}

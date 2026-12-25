@@ -1,0 +1,158 @@
+namespace aiconnect.tests
+
+@derive(std.Json, Eq, Show)
+struct SampleCard {
+    title: str,
+    question: str,
+}
+
+test "openai generate_text and tool call decoding" {
+    provide { http.Client.Stub(.empty()) } {
+        let reply = r#"{"id":"chatcmpl-1","model":"gpt-4o-mini","choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"Olá, mundo!","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"raiz\"}"}}]}}],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}"#
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, reply)
+        let cfg = aiconnect.ClientConfig.openai("sk-test", "gpt-4o-mini")
+        let resp = aiconnect.generate_text(cfg, aiconnect.GenerateRequest.user("oi"))?
+        assert resp.text == "Olá, mundo!"
+        assert resp.finish_reason == .ToolCalls
+        assert resp.usage.total_tokens == 20
+        assert resp.tool_calls.len() == 1
+        assert resp.tool_calls[0].name == "lookup"
+    }
+}
+
+test "openai sse streaming parses deltas and usage" {
+    provide { http.Client.Stub(.empty()) } {
+        let sse = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"pensando\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Oi \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"tudo bem?\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":4,\"total_tokens\":9}}\n\ndata: [DONE]\n\n"
+        http.ClientStubCtrl.on_post("/api/v1/chat/completions", 200, sse)
+        let cfg = aiconnect.ClientConfig.openrouter("or-test", "openai/gpt-4o-mini")
+        let events = aiconnect.stream_text(cfg, aiconnect.GenerateRequest.user("hi"))?
+        assert events.len() >= 4
+        let saw_reasoning = false
+        let text = ""
+        for i in 0..events.len() {
+            match events[i] {
+                .ReasoningDelta(r) => if r == "pensando" { saw_reasoning = true }
+                .TextDelta(t) => text.push(t)
+                _ => ()
+            }
+        }
+        assert saw_reasoning
+        assert text == "Oi tudo bem?"
+    }
+}
+
+test "anthropic generate_text and sse streaming" {
+    provide { http.Client.Stub(.empty()) } {
+        let reply = r#"{"model":"claude-sonnet-4","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Escuta calma."}],"usage":{"input_tokens":10,"output_tokens":6}}"#
+        http.ClientStubCtrl.on_post("/v1/messages", 200, reply)
+        let cfg = aiconnect.ClientConfig.anthropic("ant-test", "claude-sonnet-4")
+        let resp = aiconnect.generate_text(cfg, aiconnect.GenerateRequest.user("teste").with_system("Seja breve."))?
+        assert resp.text == "Escuta calma."
+        assert resp.reasoning == "hmm"
+        assert resp.finish_reason == .Stop
+        assert resp.usage.total_tokens == 16
+    }
+    let sse = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Parte 1 \"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Parte 2\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    let evs = aiconnect.anthropic.decode_sse_stream(sse)
+    assert evs.len() == 3
+}
+
+test "google gemini generate_text" {
+    provide { http.Client.Stub(.empty()) } {
+        let reply = r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Uma pergunta "},{"text":"aberta?"}]}}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3,"totalTokenCount":10}}"#
+        http.ClientStubCtrl.on_post("/v1beta/models/gemini-2.5-flash:generateContent", 200, reply)
+        let cfg = aiconnect.ClientConfig.google("gem-test", "gemini-2.5-flash")
+        let resp = aiconnect.generate_text(cfg, aiconnect.GenerateRequest.user("oi"))?
+        assert resp.text == "Uma pergunta aberta?"
+        assert resp.usage.total_tokens == 10
+        assert resp.finish_reason == .Stop
+    }
+}
+
+test "ollama native chat and ndjson streaming" {
+    provide { http.Client.Stub(.empty()) } {
+        let reply = r#"{"model":"qwen3:8b","message":{"role":"assistant","content":"Local OK","thinking":"ok"},"done":true,"prompt_eval_count":9,"eval_count":4}"#
+        http.ClientStubCtrl.on_post("/api/chat", 200, reply)
+        let cfg = aiconnect.ClientConfig.ollama("http://127.0.0.1:11434", "qwen3:8b")
+        let resp = aiconnect.generate_text(cfg, aiconnect.GenerateRequest.user("oi"))?
+        assert resp.text == "Local OK"
+        assert resp.reasoning == "ok"
+        assert resp.usage.total_tokens == 13
+    }
+    let ndjson = "{\"message\":{\"content\":\"A\"},\"done\":false}\n{\"message\":{\"content\":\"B\"},\"done\":true,\"prompt_eval_count\":2,\"eval_count\":3}\n"
+    let evs = aiconnect.ollama.decode_ndjson_stream(ndjson)
+    assert evs.len() == 4
+}
+
+test "generate_object extracts fenced json" {
+    provide { http.Client.Stub(.empty()) } {
+        let reply = r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"```json\n{\"title\":\"Lupa\",\"question\":\"O que isso carrega?\"}\n```"}}]}"#
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, reply)
+        let cfg = aiconnect.ClientConfig.compat("http://127.0.0.1:8080/v1", "k", "gpt-4o-mini")
+        let (card, resp) = aiconnect.generate_object<SampleCard>(cfg, aiconnect.GenerateRequest.user("gere"), "")?
+        assert card.title == "Lupa"
+        assert card.question == "O que isso carrega?"
+        assert resp.attempts == 1
+    }
+}
+
+test "retry helpers parse retry-after and bound backoff" {
+    assert aiconnect.retry.is_retryable_status(429)
+    assert aiconnect.retry.is_retryable_status(503)
+    assert !aiconnect.retry.is_retryable_status(400)
+    assert aiconnect.retry.is_capacity_message("Model overloaded, try again")
+    assert aiconnect.retry.parse_retry_after_ms(.Some("5"), 1200) == .Some(1200)
+    assert aiconnect.retry.parse_retry_after_ms(.Some("1"), 2000) == .Some(1000)
+    assert aiconnect.retry.backoff_ms(0, 700, 1200, .None) == 700
+    assert aiconnect.retry.backoff_ms(2, 700, 1200, .None) == 1200
+}
+
+test "decision triage supports gemini-decisions, systemone, and fallback" {
+    let qs: Vec<aiconnect.DecisionQuestion> = [
+        aiconnect.DecisionQuestion { key: "direct_risk", text: "Há risco direto?" },
+        aiconnect.DecisionQuestion { key: "divert", text: "Sugerir desvio?" },
+    ]
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/v1beta/decisions",
+            200,
+            r#"{"model":"gemini-decision-2","answers":{"direct_risk":{"noul":0.04},"divert":{"noul":0.78}}}"#,
+        )
+        let primary = aiconnect.DecisionConfig {
+            protocol: .GeminiDecisions,
+            base_url: "https://generativelanguage.googleapis.com",
+            api_key: "gk",
+            model: "gemini-decision-2",
+        }
+        let res = aiconnect.decide(primary, .None, "{\"speech\":\"teste\"}", qs)?
+        assert res.prob("direct_risk") == 0.04
+        assert res.prob("divert") == 0.78
+        assert !res.used_fallback
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1beta/decisions", 503, r#"{"error":{"message":"unavailable"}}"#)
+        http.ClientStubCtrl.on_post(
+            "/v1/systemone",
+            200,
+            r#"{"model":"jev-latest","answers":{"direct_risk":{"noul":0.25},"divert":{"noul":0.1}}}"#,
+        )
+        let primary = aiconnect.DecisionConfig {
+            protocol: .GeminiDecisions,
+            base_url: "https://primary.local",
+            max_retries: 0,
+        }
+        let fb = aiconnect.DecisionConfig {
+            protocol: .SystemOne,
+            base_url: "https://fallback.local",
+            max_retries: 0,
+        }
+        let res = aiconnect.decide(primary, .Some(fb), "{\"speech\":\"teste\"}", qs)?
+        assert res.used_fallback
+        assert res.prob("direct_risk") == 0.25
+    }
+}
+
+test "json extract_json_payload handles prose around object" {
+    let raw = "Aqui está o resultado:\n{\"ok\":true,\"nested\":{\"a\":1}}\nObrigado."
+    assert aiconnect.json.extract_json_payload(raw) == "{\"ok\":true,\"nested\":{\"a\":1}}"
+}

@@ -1,0 +1,43 @@
+namespace aiconnect.retry
+
+/// Return true if an HTTP status code is considered transiently retryable.
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 429 || status == 502 || status == 503 || status == 504
+}
+
+/// Return true if an error message hints at transient upstream capacity/overload.
+pub fn is_capacity_message(msg: str) -> bool {
+    let lower = aiconnect.lower_ascii(msg)
+    lower.contains("overloaded")
+        || lower.contains("capacity")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("try again")
+}
+
+/// Parse an integer `Retry-After` header value in seconds, clamped to `max_ms`.
+pub fn parse_retry_after_ms(header_val: Option<str>, max_ms: u64) -> Option<u64> {
+    let .Some(raw) = header_val else { return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let secs: Option<u64> = try std.num.parse_u64(trimmed)
+    match secs {
+        .Some(s) => {
+            let ms = if s > 60 { 60_000 } else { s * 1000 }
+            .Some(std.num.min(ms, max_ms))
+        }
+        .None => .None
+    }
+}
+
+/// Compute bounded exponential backoff delay for retry attempt `attempt` (0-indexed).
+pub fn backoff_ms(attempt: u64, base_ms: u64, max_ms: u64, retry_after_ms: Option<u64>) -> u64 {
+    if retry_after_ms is .Some(ra) {
+        return std.num.min(ra, max_ms)
+    }
+    let shift = std.num.min(attempt, 6u64)
+    let mult = 1u64 << shift
+    std.num.min(base_ms * mult, max_ms)
+}

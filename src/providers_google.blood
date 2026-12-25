@@ -1,0 +1,138 @@
+namespace aiconnect.google
+
+pub fn generate_endpoint(base_url: str, model: str, stream: bool) -> str {
+    let url = base_url.trim()
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    let base = if url.ends_with("/v1beta") || url.ends_with("/v1") { url } else { "${url}/v1beta" }
+    if stream {
+        "${base}/models/${model}:streamGenerateContent?alt=sse"
+    } else {
+        "${base}/models/${model}:generateContent"
+    }
+}
+
+pub fn encode_request(req: aiconnect.GenerateRequest) -> str {
+    let out = std.text.Builder.new()
+    out.push_byte('{')
+    let wrote = false
+    if !req.system.trim().is_empty() {
+        out.push_str("\"systemInstruction\":{\"parts\":[{\"text\":")
+        out.push_str(aiconnect.json.quote(req.system))
+        out.push_str("}]}")
+        wrote = true
+    }
+    if wrote { out.push_byte(',') }
+    out.push_str("\"contents\":[")
+    let first = true
+    for i in 0..req.messages.len() {
+        let m = req.messages[i]
+        if m.role == .System { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        let role_str = if m.role == .Assistant { "model" } else { "user" }
+        out.push_str("{\"role\":")
+        out.push_str(aiconnect.json.quote(role_str))
+        out.push_str(",\"parts\":[{\"text\":")
+        out.push_str(aiconnect.json.quote(m.content))
+        out.push_str("}]}")
+    }
+    out.push_byte(']')
+    let has_gen = req.temperature.is_some() || req.max_tokens.is_some() || req.json_mode || !req.reasoning_effort.is_empty()
+    if has_gen {
+        out.push_str(",\"generationConfig\":{")
+        let gfirst = true
+        if req.temperature is .Some(t) {
+            out.push_str("\"temperature\":$t")
+            gfirst = false
+        }
+        if req.max_tokens is .Some(mt) {
+            if !gfirst { out.push_byte(',') }
+            out.push_str("\"maxOutputTokens\":$mt")
+            gfirst = false
+        }
+        if req.json_mode {
+            if !gfirst { out.push_byte(',') }
+            out.push_str("\"responseMimeType\":\"application/json\"")
+            gfirst = false
+        }
+        if !req.reasoning_effort.is_empty() {
+            if !gfirst { out.push_byte(',') }
+            out.push_str("\"thinkingConfig\":{\"thinkingLevel\":")
+            out.push_str(aiconnect.json.quote(req.reasoning_effort))
+            out.push_byte('}')
+        }
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    out.finish()
+}
+
+pub fn decode_response(raw_body: str, model: str) -> Result<aiconnect.GenerateResponse, aiconnect.AiError> {
+    let val = match aiconnect.json.parse(raw_body) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(.InvalidResponse { message: "invalid gemini json: $msg", raw: raw_body.clone() })
+    }
+    let candidates = val.get("candidates").map({ move x => x.as_arr() }) ?? []
+    if candidates.is_empty() {
+        return .Err(.InvalidResponse { message: "gemini response missing candidates", raw: raw_body.clone() })
+    }
+    let first = candidates[0]
+    let finish = first.get("finishReason").and_then({ move x => x.as_str() }) ?? ""
+    let text_buf = std.text.Builder.new()
+    if first.get("content") is .Some(c) {
+        let parts = c.get("parts").map({ move x => x.as_arr() }) ?? []
+        for i in 0..parts.len() {
+            if parts[i].get("text").and_then({ move x => x.as_str() }) is .Some(t) {
+                text_buf.push_str(t)
+            }
+        }
+    }
+    let usage = match val.get("usageMetadata") {
+        .Some(u) => {
+            let inp = u.get("promptTokenCount").and_then({ move x => x.as_u64() }) ?? 0
+            let out = u.get("candidatesTokenCount").and_then({ move x => x.as_u64() }) ?? 0
+            let tot = u.get("totalTokenCount").and_then({ move x => x.as_u64() }) ?? (inp + out)
+            aiconnect.Usage { input_tokens: inp, output_tokens: out, total_tokens: tot }
+        }
+        .None => aiconnect.Usage {}
+    }
+    let mapped_finish = match aiconnect.lower_ascii(finish) {
+        "stop" => aiconnect.FinishReason.Stop
+        "max_tokens" => aiconnect.FinishReason.Length
+        "safety" | "recitation" => aiconnect.FinishReason.ContentFilter
+        _ => aiconnect.FinishReason.Unknown
+    }
+    .Ok(aiconnect.GenerateResponse {
+        text: text_buf.finish(),
+        usage,
+        finish_reason: mapped_finish,
+        model: model.clone(),
+        provider: "google",
+        attempts: 1,
+        raw_body: raw_body.clone(),
+    })
+}
+
+pub fn decode_sse_stream(raw_sse: str) -> Vec<aiconnect.StreamEvent> {
+    let frames = aiconnect.sse.parse_sse_frames(raw_sse)
+    let events: Vec<aiconnect.StreamEvent> = []
+    for i in 0..frames.len() {
+        let data = frames[i].data.trim()
+        if data.is_empty() { continue }
+        match decode_response(data, "") {
+            .Ok(resp) => {
+                if !resp.text.is_empty() {
+                    events.push(.TextDelta(resp.text))
+                }
+                if resp.usage.total_tokens > 0 {
+                    events.push(.UsageUpdate(resp.usage))
+                }
+                if resp.finish_reason != .Unknown {
+                    events.push(.Done(resp.finish_reason))
+                }
+            }
+            .Err(err) => events.push(.Error(err.message()))
+        }
+    }
+    events
+}

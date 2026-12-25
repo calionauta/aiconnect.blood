@@ -1,0 +1,105 @@
+namespace aiconnect.ollama
+
+pub fn chat_endpoint(base_url: str) -> str {
+    let url = base_url.trim()
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    if url.ends_with("/api/chat") { return url }
+    "${url}/api/chat"
+}
+
+pub fn encode_request(model: str, req: aiconnect.GenerateRequest, stream: bool) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("{\"model\":")
+    out.push_str(aiconnect.json.quote(model))
+    out.push_str(",\"stream\":")
+    out.push_str(if stream { "true" } else { "false" })
+    out.push_str(",\"messages\":[")
+    let first = true
+    if !req.system.trim().is_empty() {
+        out.push_str("{\"role\":\"system\",\"content\":")
+        out.push_str(aiconnect.json.quote(req.system))
+        out.push_byte('}')
+        first = false
+    }
+    for i in 0..req.messages.len() {
+        let m = req.messages[i]
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"role\":")
+        out.push_str(aiconnect.json.quote(aiconnect.Role.as_str(m.role)))
+        out.push_str(",\"content\":")
+        out.push_str(aiconnect.json.quote(m.content))
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if req.json_mode {
+        out.push_str(",\"format\":\"json\"")
+    }
+    if req.temperature.is_some() || req.max_tokens.is_some() {
+        out.push_str(",\"options\":{")
+        let ofirst = true
+        if req.temperature is .Some(t) {
+            out.push_str("\"temperature\":$t")
+            ofirst = false
+        }
+        if req.max_tokens is .Some(mt) {
+            if !ofirst { out.push_byte(',') }
+            out.push_str("\"num_predict\":$mt")
+        }
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    out.finish()
+}
+
+pub fn decode_response(raw_body: str, fallback_model: str) -> Result<aiconnect.GenerateResponse, aiconnect.AiError> {
+    let val = match aiconnect.json.parse(raw_body) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(.InvalidResponse { message: "invalid ollama json: $msg", raw: raw_body.clone() })
+    }
+    let model = val.get("model").and_then({ move x => x.as_str() }) ?? fallback_model.clone()
+    let text = val.get("message").and_then({ move m => m.get("content").and_then({ move x => x.as_str() }) }) ?? ""
+    let reasoning = val.get("message").and_then({ move m => m.get("thinking").and_then({ move x => x.as_str() }) }) ?? ""
+    let inp = val.get("prompt_eval_count").and_then({ move x => x.as_u64() }) ?? 0
+    let out = val.get("eval_count").and_then({ move x => x.as_u64() }) ?? 0
+    let done = val.get("done").and_then({ move x => x.as_bool() }) ?? true
+    .Ok(aiconnect.GenerateResponse {
+        text,
+        reasoning,
+        usage: aiconnect.Usage { input_tokens: inp, output_tokens: out, total_tokens: inp + out },
+        finish_reason: if done { .Stop } else { .Unknown },
+        model,
+        provider: "ollama",
+        attempts: 1,
+        raw_body: raw_body.clone(),
+    })
+}
+
+pub fn decode_ndjson_stream(raw_body: str) -> Vec<aiconnect.StreamEvent> {
+    let lines = aiconnect.sse.parse_ndjson_lines(raw_body)
+    let events: Vec<aiconnect.StreamEvent> = []
+    for i in 0..lines.len() {
+        let val = match aiconnect.json.parse(lines[i]) {
+            .Ok(v) => v
+            .Err(msg) => { events.push(.Error("invalid ollama ndjson: $msg")); continue }
+        }
+        if val.get("message") is .Some(m) {
+            if m.get("thinking").and_then({ move x => x.as_str() }) is .Some(th) {
+                if !th.is_empty() { events.push(.ReasoningDelta(th)) }
+            }
+            if m.get("content").and_then({ move x => x.as_str() }) is .Some(c) {
+                if !c.is_empty() { events.push(.TextDelta(c)) }
+            }
+        }
+        let done = val.get("done").and_then({ move x => x.as_bool() }) ?? false
+        if done {
+            let inp = val.get("prompt_eval_count").and_then({ move x => x.as_u64() }) ?? 0
+            let out = val.get("eval_count").and_then({ move x => x.as_u64() }) ?? 0
+            if inp > 0 || out > 0 {
+                events.push(.UsageUpdate(aiconnect.Usage { input_tokens: inp, output_tokens: out, total_tokens: inp + out }))
+            }
+            events.push(.Done(.Stop))
+        }
+    }
+    events
+}

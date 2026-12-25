@@ -1,0 +1,186 @@
+namespace aiconnect.decision
+
+/// Resolve the endpoint URL for any supported decision triage protocol.
+pub fn endpoint_for(base_url: str, protocol: aiconnect.DecisionProtocol) -> str {
+    let url = base_url.trim()
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    match protocol {
+        .GeminiDecisions => {
+            if url.ends_with("/decisions") { return url }
+            if url.ends_with("/v1beta") { return "${url}/decisions" }
+            "${url}/v1beta/decisions"
+        }
+        .OpenAIJson => {
+            if url.ends_with("/chat/completions") { return url }
+            if url.ends_with("/v1") { return "${url}/chat/completions" }
+            "${url}/v1/chat/completions"
+        }
+        .SimpleJev => {
+            if url.ends_with("/v1/classifier") { return url }
+            if url.ends_with("/v1") { return "${url}/classifier" }
+            "${url}/v1/classifier"
+        }
+        .OpenAIDecisions => {
+            if url.ends_with("/decisions") { return url }
+            if url.ends_with("/v1") { return "${url}/decisions" }
+            "${url}/v1/decisions"
+        }
+        .SystemOne => {
+            if url.ends_with("/systemone") { return url }
+            if url.ends_with("/v1") { return "${url}/systemone" }
+            "${url}/v1/systemone"
+        }
+    }
+}
+
+pub fn default_model(protocol: aiconnect.DecisionProtocol) -> str {
+    match protocol {
+        .GeminiDecisions => "gemini-decision-2"
+        .OpenAIJson => "gpt-4o-mini"
+        .SimpleJev => "featherless-ai/Qwen3.8-27B-classifier"
+        .OpenAIDecisions => "gpt-6-luna"
+        .SystemOne => "jev-latest"
+    }
+}
+
+priv fn clamp_prob(p: f64) -> f64 {
+    if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
+}
+
+/// Encode decision request body matching each protocol's exact wire schema.
+pub fn encode_request(
+    cfg: aiconnect.DecisionConfig,
+    state_json: str,
+    questions: Vec<aiconnect.DecisionQuestion>,
+) -> str {
+    let model = if cfg.model.trim().is_empty() { default_model(cfg.protocol) } else { cfg.model.trim().clone() }
+    let out = std.text.Builder.new()
+    match cfg.protocol {
+        .GeminiDecisions => {
+            out.push_str("{\"model\":")
+            out.push_str(aiconnect.json.quote(model))
+            out.push_str(",\"input\":")
+            out.push_str(aiconnect.json.quote(state_json))
+            out.push_str(",\"questions\":{")
+            for i in 0..questions.len() {
+                if i > 0 { out.push_byte(',') }
+                let q = questions[i]
+                out.push_str(aiconnect.json.quote(q.key))
+                out.push_str(":{\"type\":\"noul\",\"instructions\":")
+                out.push_str(aiconnect.json.quote(q.text))
+                out.push_byte('}')
+            }
+            out.push_str("}}")
+        }
+        .OpenAIDecisions => {
+            out.push_str("{\"model\":")
+            out.push_str(aiconnect.json.quote(model))
+            out.push_str(",\"input\":")
+            out.push_str(aiconnect.json.quote(state_json))
+            out.push_str(",\"questions\":{")
+            for i in 0..questions.len() {
+                if i > 0 { out.push_byte(',') }
+                let q = questions[i]
+                out.push_str(aiconnect.json.quote(q.key))
+                out.push_str(":{\"type\":\"boolean\",\"instructions\":")
+                out.push_str(aiconnect.json.quote(q.text))
+                out.push_byte('}')
+            }
+            out.push_str("}}")
+        }
+        .OpenAIJson => {
+            let prompt = std.text.Builder.new()
+            prompt.push_str("Avalie cada pergunta abaixo sobre o estado fornecido. Responda SOMENTE JSON com probabilidades de 0.0 a 1.0.\nESTADO:\n")
+            prompt.push_str(state_json)
+            prompt.push_str("\nPERGUNTAS:\n")
+            for i in 0..questions.len() {
+                let q = questions[i]
+                prompt.push_str("- ${q.key}: ${q.text}\n")
+            }
+            let req = aiconnect.GenerateRequest.user(prompt.finish())
+                .with_system("Retorne apenas um objeto JSON {\"answers\":{\"<key>\":<float 0..1>}}.")
+                .with_json_mode(true)
+                .with_temperature(0.0)
+                .with_reasoning_effort(cfg.reasoning_effort)
+            return aiconnect.openai.encode_request(model, req, false)
+        }
+        .SystemOne | .SimpleJev => {
+            out.push_str("{\"model\":")
+            out.push_str(aiconnect.json.quote(model))
+            out.push_str(",\"state\":")
+            out.push_str(if state_json.trim().starts_with("{") { state_json } else { aiconnect.json.quote(state_json) })
+            out.push_str(",\"questions\":{")
+            for i in 0..questions.len() {
+                if i > 0 { out.push_byte(',') }
+                let q = questions[i]
+                out.push_str(aiconnect.json.quote(q.key))
+                out.push_str(":{\"type\":\"noul\",\"instructions\":")
+                out.push_str(aiconnect.json.quote(q.text))
+                out.push_byte('}')
+            }
+            out.push_str("}}")
+        }
+    }
+    out.finish()
+}
+
+/// Normalize answers from any decision protocol into `Map<str, f64>` in `[0.0, 1.0]`.
+pub fn decode_response(
+    protocol: aiconnect.DecisionProtocol,
+    raw_body: str,
+    questions: Vec<aiconnect.DecisionQuestion>,
+    fallback_model: str,
+) -> Result<aiconnect.DecisionResult, aiconnect.AiError> {
+    let payload = if protocol == .OpenAIJson {
+        let resp = aiconnect.openai.decode_response(raw_body, fallback_model, "openai-json")?
+        aiconnect.json.extract_json_payload(resp.text)
+    } else {
+        raw_body.clone()
+    }
+    let val = match aiconnect.json.parse(payload) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(.InvalidResponse { message: "invalid decision json: $msg", raw: raw_body.clone() })
+    }
+    let model = val.get("model").and_then({ move x => x.as_str() }) ?? fallback_model.clone()
+    let answers_opt = val.get("answers")
+    let source = match answers_opt {
+        .Some(a) => a
+        .None => val
+    }
+    let probs: Map<str, f64> = Map.new()
+    for i in 0..questions.len() {
+        let k = questions[i].key
+        if source.get(k) is .Some(item) {
+            let p_opt: Option<f64> = match item {
+                .Num(f) => .Some(f)
+                .Int(n) => .Some(n.to_f64())
+                .Bool(b) => .Some(if b { 1.0 } else { 0.0 })
+                .Obj(_) => {
+                    if item.get("noul").and_then({ move x => x.as_f64() }) is .Some(v) {
+                        .Some(v)
+                    } else if item.get("probability").and_then({ move x => x.as_f64() }) is .Some(v) {
+                        .Some(v)
+                    } else if item.get("answer").and_then({ move x => x.as_f64() }) is .Some(v) {
+                        .Some(v)
+                    } else {
+                        item.get("score").and_then({ move x => x.as_f64() })
+                    }
+                }
+                _ => .None
+            }
+            if p_opt is .Some(p) {
+                probs.insert(k.clone(), clamp_prob(p))
+            }
+        }
+    }
+    if probs.len() == 0 {
+        return .Err(.InvalidResponse { message: "decision response contained no matching probabilities", raw: raw_body.clone() })
+    }
+    .Ok(aiconnect.DecisionResult {
+        probabilities: probs,
+        model,
+        protocol: aiconnect.DecisionProtocol.as_str(protocol),
+        used_fallback: false,
+        attempts: 1,
+    })
+}

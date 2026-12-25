@@ -1,0 +1,409 @@
+namespace aiconnect
+
+/// Supported AI provider families.
+@derive(Eq, Show, Copy)
+pub enum ProviderKind {
+    OpenAI,
+    Anthropic,
+    Google,
+    OpenRouter,
+    Ollama,
+    Compat,
+}
+
+/// ASCII lowercase helper.
+pub fn lower_ascii(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    try { out.to_str()? } catch { _ => s.clone() }
+}
+
+pub fn ProviderKind.from_str(s: str) -> ProviderKind {
+    match lower_ascii(s.trim()) {
+        "openai" => .OpenAI
+        "anthropic" | "claude" => .Anthropic
+        "google" | "gemini" => .Google
+        "openrouter" => .OpenRouter
+        "ollama" => .Ollama
+        _ => .Compat
+    }
+}
+
+pub fn ProviderKind.as_str(p: ProviderKind) -> str {
+    match p {
+        .OpenAI => "openai"
+        .Anthropic => "anthropic"
+        .Google => "google"
+        .OpenRouter => "openrouter"
+        .Ollama => "ollama"
+        .Compat => "compat"
+    }
+}
+
+pub fn ProviderKind.default_base_url(p: ProviderKind) -> str {
+    match p {
+        .OpenAI => "https://api.openai.com/v1"
+        .Anthropic => "https://api.anthropic.com/v1"
+        .Google => "https://generativelanguage.googleapis.com/v1beta"
+        .OpenRouter => "https://openrouter.ai/api/v1"
+        .Ollama => "http://127.0.0.1:11434"
+        .Compat => "http://127.0.0.1:8080/v1"
+    }
+}
+
+pub fn ProviderKind.env_key_name(p: ProviderKind) -> str {
+    match p {
+        .OpenAI => "OPENAI_API_KEY"
+        .Anthropic => "ANTHROPIC_API_KEY"
+        .Google => "GEMINI_API_KEY"
+        .OpenRouter => "OPENROUTER_API_KEY"
+        .Ollama => "OLLAMA_HOST"
+        .Compat => "COMPAT_API_KEY"
+    }
+}
+
+/// Message role in a chat conversation.
+@derive(Eq, Show, Copy)
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+pub fn Role.as_str(r: Role) -> str {
+    match r {
+        .System => "system"
+        .User => "user"
+        .Assistant => "assistant"
+        .Tool => "tool"
+    }
+}
+
+/// A tool/function call emitted by a model.
+@derive(Eq, Show)
+pub struct ToolCall {
+    pub id: str = "",
+    pub name: str = "",
+    pub arguments_json: str = "{}",
+}
+
+/// A tool/function definition offered to a model.
+@derive(Eq, Show)
+pub struct ToolDef {
+    pub name: str,
+    pub description: str = "",
+    pub parameters_json: str = r#"{"type":"object","properties":{}}"#,
+}
+
+/// A single chat message.
+@derive(Eq, Show)
+pub struct Message {
+    pub role: Role,
+    pub content: str,
+    pub name: str = "",
+    pub tool_call_id: str = "",
+    pub tool_calls: Vec<ToolCall> = [],
+}
+
+pub fn Message.system(content: str) -> Message {
+    Message { role: .System, content: content.clone() }
+}
+
+pub fn Message.user(content: str) -> Message {
+    Message { role: .User, content: content.clone() }
+}
+
+pub fn Message.assistant(content: str) -> Message {
+    Message { role: .Assistant, content: content.clone() }
+}
+
+pub fn Message.tool(tool_call_id: str, name: str, content: str) -> Message {
+    Message { role: .Tool, content: content.clone(), name: name.clone(), tool_call_id: tool_call_id.clone() }
+}
+
+/// Token usage reported by a provider.
+@derive(Eq, Show, Copy)
+pub struct Usage {
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub total_tokens: u64 = 0,
+}
+
+/// Normalized completion termination reason.
+@derive(Eq, Show, Copy)
+pub enum FinishReason {
+    Stop,
+    Length,
+    ToolCalls,
+    ContentFilter,
+    Unknown,
+}
+
+pub fn FinishReason.from_str(s: str) -> FinishReason {
+    match lower_ascii(s.trim()) {
+        "stop" | "end_turn" | "stop_sequence" => .Stop
+        "length" | "max_tokens" => .Length
+        "tool_calls" | "tool_use" | "function_call" => .ToolCalls
+        "content_filter" | "safety" | "recitation" => .ContentFilter
+        _ => .Unknown
+    }
+}
+
+/// Provider configuration for requests.
+@derive(Eq, Show)
+pub struct ClientConfig {
+    pub provider: ProviderKind,
+    pub base_url: str = "",
+    pub api_key: str = "",
+    pub model: str,
+    pub timeout_ms: u64 = 75_000,
+    pub max_retries: u64 = 1,
+    pub retry_base_ms: u64 = 700,
+    pub max_retry_ms: u64 = 2_000,
+    pub default_headers: Vec<(str, str)> = [],
+}
+
+pub fn ClientConfig.openai(api_key: str, model: str) -> ClientConfig {
+    ClientConfig {
+        provider: .OpenAI,
+        base_url: ProviderKind.default_base_url(.OpenAI),
+        api_key: api_key.clone(),
+        model: model.clone(),
+    }
+}
+
+pub fn ClientConfig.anthropic(api_key: str, model: str) -> ClientConfig {
+    ClientConfig {
+        provider: .Anthropic,
+        base_url: ProviderKind.default_base_url(.Anthropic),
+        api_key: api_key.clone(),
+        model: model.clone(),
+    }
+}
+
+pub fn ClientConfig.google(api_key: str, model: str) -> ClientConfig {
+    ClientConfig {
+        provider: .Google,
+        base_url: ProviderKind.default_base_url(.Google),
+        api_key: api_key.clone(),
+        model: model.clone(),
+    }
+}
+
+pub fn ClientConfig.openrouter(api_key: str, model: str) -> ClientConfig {
+    ClientConfig {
+        provider: .OpenRouter,
+        base_url: ProviderKind.default_base_url(.OpenRouter),
+        api_key: api_key.clone(),
+        model: model.clone(),
+    }
+}
+
+pub fn ClientConfig.ollama(base_url: str, model: str) -> ClientConfig {
+    let url = if base_url.trim().is_empty() {
+        ProviderKind.default_base_url(.Ollama)
+    } else {
+        base_url.trim().clone()
+    }
+    ClientConfig {
+        provider: .Ollama,
+        base_url: url,
+        api_key: "",
+        model: model.clone(),
+    }
+}
+
+pub fn ClientConfig.compat(base_url: str, api_key: str, model: str) -> ClientConfig {
+    ClientConfig {
+        provider: .Compat,
+        base_url: base_url.trim().clone(),
+        api_key: api_key.clone(),
+        model: model.clone(),
+    }
+}
+
+pub fn ClientConfig.effective_base_url(cfg: ClientConfig) -> str {
+    let raw = if cfg.base_url.trim().is_empty() {
+        ProviderKind.default_base_url(cfg.provider)
+    } else {
+        cfg.base_url.trim().clone()
+    }
+    let trimmed = raw
+    while trimmed.ends_with("/") {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    trimmed
+}
+
+/// Request payload for `generate_text`, `stream_text`, and `generate_object`.
+@derive(Eq, Show)
+pub struct GenerateRequest {
+    pub system: str = "",
+    pub messages: Vec<Message> = [],
+    pub temperature: Option<f64> = .None,
+    pub max_tokens: Option<u64> = .None,
+    pub json_mode: bool = false,
+    pub reasoning_effort: str = "",
+    pub tools: Vec<ToolDef> = [],
+    pub model_override: str = "",
+}
+
+pub fn GenerateRequest.user(prompt: str) -> GenerateRequest {
+    GenerateRequest {
+        messages: [Message.user(prompt)],
+    }
+}
+
+pub fn GenerateRequest.with_system(move r: GenerateRequest, system: str) -> GenerateRequest {
+    r.system = system.clone()
+    move r
+}
+
+pub fn GenerateRequest.with_temperature(move r: GenerateRequest, temp: f64) -> GenerateRequest {
+    r.temperature = .Some(temp)
+    move r
+}
+
+pub fn GenerateRequest.with_max_tokens(move r: GenerateRequest, max_tokens: u64) -> GenerateRequest {
+    r.max_tokens = .Some(max_tokens)
+    move r
+}
+
+pub fn GenerateRequest.with_json_mode(move r: GenerateRequest, enabled: bool) -> GenerateRequest {
+    r.json_mode = enabled
+    move r
+}
+
+pub fn GenerateRequest.with_reasoning_effort(move r: GenerateRequest, effort: str) -> GenerateRequest {
+    r.reasoning_effort = effort.trim().clone()
+    move r
+}
+
+pub fn GenerateRequest.with_tools(move r: GenerateRequest, move tools: Vec<ToolDef>) -> GenerateRequest {
+    r.tools = move tools
+    move r
+}
+
+/// Normalized response from a non-streaming generation call.
+@derive(Eq, Show)
+pub struct GenerateResponse {
+    pub text: str = "",
+    pub reasoning: str = "",
+    pub tool_calls: Vec<ToolCall> = [],
+    pub usage: Usage = Usage {},
+    pub finish_reason: FinishReason = .Unknown,
+    pub model: str = "",
+    pub provider: str = "",
+    pub attempts: u64 = 1,
+    pub raw_body: str = "",
+}
+
+/// Streaming event emitted during `stream_text`.
+@derive(Eq, Show)
+pub enum StreamEvent {
+    TextDelta(str),
+    ReasoningDelta(str),
+    ToolCallDelta { index: u64, id: str, name: str, arguments_delta: str },
+    UsageUpdate(Usage),
+    Done(FinishReason),
+    Error(str),
+}
+
+/// Structured error returned by all `aiconnect` operations.
+@derive(Eq, Show)
+pub enum AiError {
+    MissingConfig { message: str },
+    Http { status: u16, message: str, retryable: bool, retry_after_ms: Option<u64> },
+    Transport { message: str, retryable: bool },
+    InvalidResponse { message: str, raw: str },
+    DecodeFailed { message: str, raw: str },
+}
+
+pub fn AiError.message(err: AiError) -> str {
+    match err {
+        .MissingConfig { message } => message.clone()
+        .Http { message, .. } => message.clone()
+        .Transport { message, .. } => message.clone()
+        .InvalidResponse { message, .. } => message.clone()
+        .DecodeFailed { message, .. } => message.clone()
+    }
+}
+
+pub fn AiError.is_retryable(err: AiError) -> bool {
+    match err {
+        .Http { retryable, .. } => retryable
+        .Transport { retryable, .. } => retryable
+        _ => false
+    }
+}
+
+/// Semantic decision protocol supported by `decide`.
+@derive(Eq, Show, Copy)
+pub enum DecisionProtocol {
+    GeminiDecisions,
+    OpenAIJson,
+    SystemOne,
+    OpenAIDecisions,
+    SimpleJev,
+}
+
+pub fn DecisionProtocol.from_str(s: str) -> DecisionProtocol {
+    match lower_ascii(s.trim()) {
+        "gemini-decisions" | "gemini" => .GeminiDecisions
+        "openai-json" => .OpenAIJson
+        "systemone" => .SystemOne
+        "openai-decisions" => .OpenAIDecisions
+        "simple-jev" => .SimpleJev
+        _ => .GeminiDecisions
+    }
+}
+
+pub fn DecisionProtocol.as_str(p: DecisionProtocol) -> str {
+    match p {
+        .GeminiDecisions => "gemini-decisions"
+        .OpenAIJson => "openai-json"
+        .SystemOne => "systemone"
+        .OpenAIDecisions => "openai-decisions"
+        .SimpleJev => "simple-jev"
+    }
+}
+
+/// One yes/no semantic triage question for `decide`.
+@derive(Eq, Show)
+pub struct DecisionQuestion {
+    pub key: str,
+    pub text: str,
+    pub question_type: str = "yesno",
+}
+
+/// Provider configuration for semantic decision triage.
+@derive(Eq, Show)
+pub struct DecisionConfig {
+    pub protocol: DecisionProtocol = .GeminiDecisions,
+    pub base_url: str = "",
+    pub api_key: str = "",
+    pub model: str = "",
+    pub timeout_ms: u64 = 6_000,
+    pub max_retries: u64 = 1,
+    pub max_retry_ms: u64 = 1_200,
+    pub reasoning_effort: str = "",
+}
+
+/// Normalized decision triage output.
+@derive(Eq, Show)
+pub struct DecisionResult {
+    pub probabilities: Map<str, f64> = Map.new(),
+    pub model: str = "",
+    pub protocol: str = "",
+    pub used_fallback: bool = false,
+    pub attempts: u64 = 1,
+}
+
+pub fn DecisionResult.prob(r: DecisionResult, key: str) -> f64 {
+    r.probabilities.lookup(key) ?? 0.0
+}

@@ -1,0 +1,208 @@
+namespace aiconnect.openai
+
+/// Build endpoint URL for OpenAI Chat Completions (also works for OpenRouter, Compat, new-api).
+pub fn chat_endpoint(base_url: str) -> str {
+    let url = base_url.trim()
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    if url.ends_with("/chat/completions") { return url }
+    if url.ends_with("/v1") || url.ends_with("/v1beta") { return "${url}/chat/completions" }
+    "${url}/v1/chat/completions"
+}
+
+/// Encode a `GenerateRequest` into an OpenAI Chat Completions JSON body.
+pub fn encode_request(model: str, req: aiconnect.GenerateRequest, stream: bool) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("{\"model\":")
+    out.push_str(aiconnect.json.quote(model))
+    out.push_str(",\"messages\":[")
+    let first = true
+    if !req.system.trim().is_empty() {
+        out.push_str("{\"role\":\"system\",\"content\":")
+        out.push_str(aiconnect.json.quote(req.system))
+        out.push_byte('}')
+        first = false
+    }
+    for i in 0..req.messages.len() {
+        let m = req.messages[i]
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"role\":")
+        out.push_str(aiconnect.json.quote(aiconnect.Role.as_str(m.role)))
+        out.push_str(",\"content\":")
+        out.push_str(aiconnect.json.quote(m.content))
+        if !m.tool_call_id.is_empty() {
+            out.push_str(",\"tool_call_id\":")
+            out.push_str(aiconnect.json.quote(m.tool_call_id))
+        }
+        if !m.tool_calls.is_empty() {
+            out.push_str(",\"tool_calls\":[")
+            for j in 0..m.tool_calls.len() {
+                if j > 0 { out.push_byte(',') }
+                let tc = m.tool_calls[j]
+                out.push_str("{\"id\":")
+                out.push_str(aiconnect.json.quote(tc.id))
+                out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                out.push_str(aiconnect.json.quote(tc.name))
+                out.push_str(",\"arguments\":")
+                out.push_str(aiconnect.json.quote(tc.arguments_json))
+                out.push_str("}}")
+            }
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if stream { out.push_str(",\"stream\":true") }
+    if req.temperature is .Some(t) {
+        out.push_str(",\"temperature\":$t")
+    }
+    if req.max_tokens is .Some(mt) {
+        out.push_str(",\"max_tokens\":$mt")
+    }
+    if req.json_mode {
+        out.push_str(",\"response_format\":{\"type\":\"json_object\"}")
+    }
+    if !req.reasoning_effort.is_empty() {
+        out.push_str(",\"reasoning_effort\":")
+        out.push_str(aiconnect.json.quote(req.reasoning_effort))
+    }
+    if !req.tools.is_empty() {
+        out.push_str(",\"tools\":[")
+        for i in 0..req.tools.len() {
+            if i > 0 { out.push_byte(',') }
+            let td = req.tools[i]
+            out.push_str("{\"type\":\"function\",\"function\":{\"name\":")
+            out.push_str(aiconnect.json.quote(td.name))
+            out.push_str(",\"description\":")
+            out.push_str(aiconnect.json.quote(td.description))
+            out.push_str(",\"parameters\":")
+            out.push_str(if td.parameters_json.trim().is_empty() { "{}" } else { td.parameters_json })
+            out.push_str("}}")
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    out.finish()
+}
+
+/// Decode a non-streaming OpenAI Chat Completions JSON response.
+pub fn decode_response(raw_body: str, fallback_model: str, provider_name: str) -> Result<aiconnect.GenerateResponse, aiconnect.AiError> {
+    let val = match aiconnect.json.parse(raw_body) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(.InvalidResponse { message: "invalid openai json: $msg", raw: raw_body.clone() })
+    }
+    let model = val.get("model").and_then({ move x => x.as_str() }) ?? fallback_model.clone()
+    let usage = decode_usage(val.get("usage"))
+    let choices = val.get("choices").map({ move x => x.as_arr() }) ?? []
+    if choices.is_empty() {
+        return .Err(.InvalidResponse { message: "openai response missing choices", raw: raw_body.clone() })
+    }
+    let first = choices[0]
+    let finish = first.get("finish_reason").and_then({ move x => x.as_str() }) ?? ""
+    let msg = first.get("message")
+    let text = match msg {
+        .Some(m) => m.get("content").and_then({ move x => x.as_str() }) ?? ""
+        .None => ""
+    }
+    let reasoning = match msg {
+        .Some(m) => m.get("reasoning_content").and_then({ move x => x.as_str() }) ?? ""
+        .None => ""
+    }
+    let tool_calls: Vec<aiconnect.ToolCall> = []
+    if msg is .Some(m) {
+        if m.get("tool_calls") is .Some(tcs_val) {
+            let arr = tcs_val.as_arr()
+            for i in 0..arr.len() {
+                let item = arr[i]
+                let id = item.get("id").and_then({ move x => x.as_str() }) ?? ""
+                let (name, args) = match item.get("function") {
+                    .Some(f) => (
+                        f.get("name").and_then({ move x => x.as_str() }) ?? "",
+                        f.get("arguments").and_then({ move x => x.as_str() }) ?? "{}",
+                    )
+                    .None => ("", "{}")
+                }
+                tool_calls.push(aiconnect.ToolCall { id, name, arguments_json: args })
+            }
+        }
+    }
+    .Ok(aiconnect.GenerateResponse {
+        text,
+        reasoning,
+        tool_calls,
+        usage,
+        finish_reason: aiconnect.FinishReason.from_str(finish),
+        model,
+        provider: provider_name.clone(),
+        attempts: 1,
+        raw_body: raw_body.clone(),
+    })
+}
+
+/// Decode an OpenAI SSE response body into normalized `StreamEvent` items.
+pub fn decode_sse_stream(raw_sse: str) -> Vec<aiconnect.StreamEvent> {
+    let frames = aiconnect.sse.parse_sse_frames(raw_sse)
+    let events: Vec<aiconnect.StreamEvent> = []
+    for i in 0..frames.len() {
+        let data = frames[i].data.trim()
+        if data.is_empty() { continue }
+        if data == "[DONE]" {
+            events.push(.Done(.Stop))
+            continue
+        }
+        let val = match aiconnect.json.parse(data) {
+            .Ok(v) => v
+            .Err(msg) => {
+                events.push(.Error("invalid sse json: $msg"))
+                continue
+            }
+        }
+        if val.get("usage") is .Some(u) {
+            let usage = decode_usage(.Some(u))
+            if usage.total_tokens > 0 || usage.input_tokens > 0 || usage.output_tokens > 0 {
+                events.push(.UsageUpdate(usage))
+            }
+        }
+        let choices = val.get("choices").map({ move x => x.as_arr() }) ?? []
+        if choices.is_empty() { continue }
+        let c = choices[0]
+        if c.get("delta") is .Some(delta) {
+            if delta.get("reasoning_content").and_then({ move x => x.as_str() }) is .Some(r) {
+                if !r.is_empty() { events.push(.ReasoningDelta(r)) }
+            }
+            if delta.get("content").and_then({ move x => x.as_str() }) is .Some(t) {
+                if !t.is_empty() { events.push(.TextDelta(t)) }
+            }
+            if delta.get("tool_calls") is .Some(tcs) {
+                let arr = tcs.as_arr()
+                for j in 0..arr.len() {
+                    let tc = arr[j]
+                    let idx = tc.get("index").and_then({ move x => x.as_u64() }) ?? j
+                    let id = tc.get("id").and_then({ move x => x.as_str() }) ?? ""
+                    let (name, ad) = match tc.get("function") {
+                        .Some(f) => (
+                            f.get("name").and_then({ move x => x.as_str() }) ?? "",
+                            f.get("arguments").and_then({ move x => x.as_str() }) ?? "",
+                        )
+                        .None => ("", "")
+                    }
+                    events.push(.ToolCallDelta { index: idx, id, name, arguments_delta: ad })
+                }
+            }
+        }
+        if c.get("finish_reason").and_then({ move x => x.as_str() }) is .Some(fr) {
+            if !fr.is_empty() {
+                events.push(.Done(aiconnect.FinishReason.from_str(fr)))
+            }
+        }
+    }
+    events
+}
+
+priv fn decode_usage(opt: Option<aiconnect.json.JsonVal>) -> aiconnect.Usage {
+    let .Some(u) = opt else { return aiconnect.Usage {} }
+    let inp = u.get("prompt_tokens").and_then({ move x => x.as_u64() }) ?? 0
+    let out = u.get("completion_tokens").and_then({ move x => x.as_u64() }) ?? 0
+    let tot = u.get("total_tokens").and_then({ move x => x.as_u64() }) ?? (inp + out)
+    aiconnect.Usage { input_tokens: inp, output_tokens: out, total_tokens: tot }
+}
