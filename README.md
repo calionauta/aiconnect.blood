@@ -323,6 +323,7 @@ Use `http.Client.Stub` (with `set_chunk_size(...)` and `StubReply.BodyErr`), `st
 ```sh
 blood check
 blood test
+bandage --fail-on warn
 BLOOD_NO_VERDICT_CACHE=1 blood test
 ```
 

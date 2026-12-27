@@ -59,11 +59,11 @@ priv linear struct LiveSlot {
     done: bool,
 }
 
-priv fn empty_live_slot(gen: u64) -> LiveSlot {
+priv fn placeholder_live_slot(gen: u64, live: bool, in_use: bool) -> LiveSlot {
     LiveSlot {
-        live: false,
+        live,
         gen,
-        in_use: false,
+        in_use,
         body: .None,
         provider: .OpenAI,
         sse: http.SseParser.new(),
@@ -75,6 +75,10 @@ priv fn empty_live_slot(gen: u64) -> LiveSlot {
         eof: true,
         done: true,
     }
+}
+
+priv fn empty_live_slot(gen: u64) -> LiveSlot {
+    placeholder_live_slot(gen, false, false)
 }
 
 priv fn new_live_slot(gen: u64, provider: ProviderKind, move body: http.BodyHandle) -> LiveSlot {
@@ -175,21 +179,7 @@ priv fn live_checkout_slot(
             if !st.slots[idx].live || st.slots[idx].gen != gen || st.slots[idx].in_use {
                 return .None
             }
-            let taken = std.mem.replace(mut st.slots[idx], LiveSlot {
-                live: true,
-                gen,
-                in_use: true,
-                body: .None,
-                provider: .OpenAI,
-                sse: http.SseParser.new(),
-                framer: std.json.Framer.new(),
-                chunk_buf: [],
-                chunk_pos: 0u64,
-                pending: [],
-                pending_pos: 0u64,
-                eof: true,
-                done: true,
-            })
+            let taken = std.mem.replace(mut st.slots[idx], placeholder_live_slot(gen, true, true))
             .Some(move taken)
         },
     )
