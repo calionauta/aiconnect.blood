@@ -1,6 +1,8 @@
 # aiconnect.blood
 
-> A lean, multi-provider AI SDK for **Blood** — built strictly on `pkg/http` and the Blood standard library, with **Convention over Configuration**, **Fail Fast**, real incremental streaming, compile-time JSON Schema output, and composable `service`/`layer` middleware.
+> One unified, strongly typed AI SDK for **Blood** — connect Blood services, CLI tools, and agent workflows to OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, and OpenAI-compatible gateways with zero dependencies beyond `pkg/http`.
+>
+> Ship reliable LLM integrations without framework bloat or extra package grants: compile-time `@derive(std.JsonSchema)` output with automatic 1-shot diagnostic repair, real chunk-by-chunk cancelable streaming, multi-step tool loops with human-in-the-loop pause, semantic decision triage, and composable `service`/`layer` middleware (`Ai.Fallback`, `Ai.Log`, and 100% offline `Ai.Stub`).
 
 `Version: v0.2.0` · `Blood: 0.0.24` · `Deps: http only (zero extra grants)` · `Tests: 100% offline` · `License: MIT`
 
@@ -22,7 +24,7 @@
   - [5. Typed Tools, Auto Loop & Human-in-the-Loop Pause](#5-typed-tools-auto-loop--human-in-the-loop-pause)
   - [6. Composable Middleware (`Ai.Fallback`, `Ai.Log`)](#6-composable-middleware-aifallback-ailog)
   - [7. Semantic Decision Triage (`decide`)](#7-semantic-decision-triage-decide)
-- [Fail-Fast & Error Handling](#fail-fast--error-handling)
+- [Error Handling & Pre-Flight Validation](#error-handling--pre-flight-validation)
 - [Offline Testing](#offline-testing)
 - [Migrating from v0.1 to v0.2](#migrating-from-v01-to-v02)
 - [Development & Verification](#development--verification)
@@ -31,7 +33,7 @@
 
 ## At a Glance
 
-`aiconnect` borrows the sharpest DX ideas from [`zendev-sh/goai`](https://github.com/zendev-sh/goai) and [`genkit-ai/genkit`](https://github.com/genkit-ai/genkit) without pulling in framework bloat.
+Everything needed to run multi-provider LLM features in production Blood applications, with a minimal surface area and no hidden runtime services.
 
 | Included | Deliberately Excluded (Non-Goals) |
 | --- | --- |
@@ -104,7 +106,7 @@ Quick reference for humans and coding agents:
 flowchart TB
     App["App / Caller"]
     SDK["Public SDK\nModel · GenerateRequest · generate_text · stream_text · generate_object · run_tools · decide"]
-    Pre["Pre-Flight Fail-Fast\nvalidate_model · validate_request · effective_capabilities · normalize_tool_messages"]
+    Pre["Pre-Flight Validation\nvalidate_model · validate_request · effective_capabilities · normalize_tool_messages"]
     Svc["shareable service aiconnect.Ai\n(pull-based linear StreamHandle)"]
     Layers["Composable Layers\nAi.Live · Ai.Fallback · Ai.Log · Ai.Stub"]
     Codecs["Wire Codecs (std.json.Writer & Value)\nopenai · anthropic · google · ollama · decision"]
@@ -133,7 +135,7 @@ flowchart TB
 ### 1. Model Configuration (Env vs Explicit)
 
 ```blood
-// Convention over Configuration (reads env vars, fails fast if key/URL is missing)
+// Reads environment variables automatically and errors immediately if a key or URL is missing
 let gem = aiconnect.Model.from_env("google/gemini-2.5-flash")?
 let router = aiconnect.Model.from_env("openrouter/openai/gpt-4o-mini")?
 let local = aiconnect.Model.ollama("qwen3:8b")?
@@ -159,7 +161,7 @@ let req = aiconnect.GenerateRequest.from_messages([
     ]),
 ])
     .with_system("Long stable system prompt...")
-    .with_prompt_caching(true) // supported on Anthropic; fails fast elsewhere
+    .with_prompt_caching(true) // supported on Anthropic; rejected immediately elsewhere
 
 let resp = aiconnect.generate_text(anthropic_model, req)?
 // resp.usage exposes input_tokens, output_tokens, total_tokens,
@@ -204,7 +206,7 @@ let (card, resp) = aiconnect.generate_object<NarrativeCard>(
 ```
 
 - Sends native schemas to **OpenAI** (`json_schema`, sets `strict: true` only when all fields are required and `additionalProperties: false`), **Anthropic** (forced tool unwrapping), **Google Gemini** (`responseSchema`), and **Ollama** (`format`).
-- Fails fast with `AiError.GenerationBlocked` on `ContentFilter` or `Length` (zero wasted repair call).
+- Stops immediately with `AiError.GenerationBlocked` on `ContentFilter` or `Length` (zero wasted repair call).
 - Strips markdown code fences and runs a 1-shot diagnostic repair retry embedding the exact `std.json.Bad` error (or your custom `.with_repair_prompt(...)`).
 
 ### 5. Typed Tools, Auto Loop & Human-in-the-Loop Pause
@@ -261,7 +263,7 @@ For `OpenAIJson`, default prompts are in English; override them via `DecisionCon
 
 ---
 
-## Fail-Fast & Error Handling
+## Error Handling & Pre-Flight Validation
 
 | `AiError` variant | When raised | Retried? | Triggers `Ai.Fallback`? |
 | --- | --- | --- | --- |

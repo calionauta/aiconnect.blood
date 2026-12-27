@@ -8,6 +8,32 @@ This is a Blood package (`package.blood` + `.blood` files) implementing a multi-
 - Run `blood check`, `blood test`, and `bandage --fail-on warn` after edits (both `blood` commands auto-sync disk; do not add `bandage-ignore-next-line` without a concrete reason).
 - Keep tests offline using `http.Client.Stub` so no test requires network access.
 
+## Testing Policy (Behavior, Red-Proofing & Anti-Theater)
+
+### What to Test (High Signal)
+
+- **Public contracts & observable outcomes:** Assert parsed wire JSON payloads, auth/protocol headers, state transitions, resource invariants (e.g., `http.ClientStubCtrl.open_body_count() == 0`), and `std.sys.Clock.Test` timing.
+- **Boundaries & failure modes first:** Pre-flight validation with zero downstream I/O, retry recovery and exhaustion, pre-header stream retry, mid-stream `BodyErr`, cancellation, context overflow, fallback eligibility, and malformed responses.
+- **Invariants & round-trips:** Message normalization, probability clamping, schema stripping, and JSON extraction exercised through public APIs; use `blood test --fuzz` where applicable.
+
+### Red-Proofing (Mandatory)
+
+- **Bug fixes:** Write a failing test reproducing the exact bug (**RED**) before fixing the code (**GREEN**).
+- **New behavior:** Red-proof every non-trivial test by verifying that a targeted fault or mutation in production code would cause the test to fail.
+- Never weaken, loosen, or delete assertions to make a test pass.
+
+### Forbidden (Test Theater / Low Signal)
+
+- No cosmetic unit tests of trivial getters, struct defaults, constants, `@derive` macros, or compiler-enforced types.
+- No mock-echo tests that only verify a mock returns what was injected into it.
+- No implementation mirroring: call public APIs (`generate_text`, `stream_text`, `generate_object`, `run_tools`, `decide`, `Model.*`) instead of calling private/internal helpers (`retry.*`, `*.encode_request`, `*.decode_response`, `extract_json_payload`) directly.
+- No shallow assertions (`is_ok`, `len > 0`, or loose `.contains(...)` on JSON bodies — parse JSON structurally via `std.json.Value.parse`).
+- No bucket tests (`"misc"`, `"gap fixes: ..."`); name each test after the contract or failure mode it enforces.
+
+### Offline Tooling
+
+- Use `Ai.Stub` for high-level orchestration tests and `http.Client.Stub`, `std.sys.Clock.Test`, and `std.sys.Env.Fixed` for wire, streaming, retry, and env-resolution tests.
+
 ## Language Convention
 
 - All code, identifiers, filenames, comments, and documentation must be in **English**.

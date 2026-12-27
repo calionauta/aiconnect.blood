@@ -20,18 +20,42 @@ struct LookupArgs {
     query: str,
 }
 
+priv struct CapturedLog {
+    level: std.log.Level,
+    msg: str,
+    fields: Vec<(str, str)>,
+}
+
+priv fn clone_captured_log(e: CapturedLog) -> CapturedLog {
+    let fs: Vec<(str, str)> = []
+    for i in 0..e.fields.len() {
+        fs.push((e.fields[i].0.clone(), e.fields[i].1.clone()))
+    }
+    CapturedLog { level: e.level, msg: e.msg.clone(), fields: move fs }
+}
+
+priv fn log_field(entry: CapturedLog, key: str) -> Option<str> {
+    for i in 0..entry.fields.len() {
+        if entry.fields[i].0 == key {
+            return .Some(entry.fields[i].1.clone())
+        }
+    }
+    .None
+}
+
 priv struct LogCaptureState {
-    count: u64 = 0u64,
-    last_msg: str = "",
+    entries: Vec<CapturedLog>,
 }
 
 priv service LogCaptureCtrl {
     fn count() -> u64;
-    fn last_msg() -> str;
+    fn entries() -> Vec<CapturedLog>;
 }
 
 priv layer LogCapture: std.Log, LogCaptureCtrl {
-    let st: std.sync.Shared<std.sync.Mutex<LogCaptureState>> = std.sync.Shared.new_mutex<LogCaptureState>(LogCaptureState {})
+    let st: std.sync.Shared<std.sync.Mutex<LogCaptureState>> = std.sync.Shared.new_mutex<LogCaptureState>(LogCaptureState {
+        entries: [],
+    })
 
     fn enabled(level: std.log.Level, target: str) -> bool {
         let _ = level
@@ -45,13 +69,20 @@ priv layer LogCapture: std.Log, LogCaptureCtrl {
         msg: str,
         fields: [std.log.Field],
     ) {
-        let _ = level
         let _ = target
         let _ = ctx
-        let _ = fields
+        let captured: Vec<(str, str)> = []
+        for i in 0..fields.len() {
+            match fields[i] {
+                .Str(k, v) => captured.push(("$k", "$v"))
+                .Int(k, v) => captured.push(("$k", "$v"))
+                .Uint(k, v) => captured.push(("$k", "$v"))
+                .Float(k, v) => captured.push(("$k", "$v"))
+                .Bool(k, v) => captured.push(("$k", if v { "true" } else { "false" }))
+            }
+        }
         std.sync.Shared.with_mutex<LogCaptureState, ()>(st, |mut s: LogCaptureState| {
-            s.count += 1u64
-            s.last_msg = msg.clone()
+            s.entries.push(CapturedLog { level, msg: msg.clone(), fields: move captured })
         })
     }
     fn begin_span(
@@ -76,13 +107,91 @@ priv layer LogCapture: std.Log, LogCaptureCtrl {
 
     fn count() -> u64 {
         std.sync.Shared.with_mutex<LogCaptureState, u64>(st, |mut s: LogCaptureState| -> u64 {
-            s.count
+            s.entries.len()
         })
     }
-    fn last_msg() -> str {
-        std.sync.Shared.with_mutex<LogCaptureState, str>(st, |mut s: LogCaptureState| -> str {
-            s.last_msg.clone()
+    fn entries() -> Vec<CapturedLog> {
+        std.sync.Shared.with_mutex<LogCaptureState, Vec<CapturedLog>>(st, |mut s: LogCaptureState| -> Vec<CapturedLog> {
+            let out: Vec<CapturedLog> = []
+            for i in 0..s.entries.len() {
+                out.push(clone_captured_log(s.entries[i]))
+            }
+            out
         })
+    }
+}
+
+priv struct SeqReply {
+    status: u16,
+    body: str,
+    headers: Vec<(str, str)> = [],
+}
+
+priv fn clone_seq_reply(r: SeqReply) -> SeqReply {
+    let hs: Vec<(str, str)> = []
+    for i in 0..r.headers.len() {
+        hs.push((r.headers[i].0.clone(), r.headers[i].1.clone()))
+    }
+    SeqReply { status: r.status, body: r.body.clone(), headers: move hs }
+}
+
+priv fn make_stub_reply(r: SeqReply) -> http.StubReply {
+    let hdrs = http.ClientHeaders.new()
+    for i in 0..r.headers.len() {
+        let (k, v) = r.headers[i]
+        let _ = try hdrs.set(k, v)
+    }
+    .Ok { status: r.status, headers: move hdrs, body: std.bytes.of_str(r.body) }
+}
+
+priv struct SeqState {
+    replies: Vec<SeqReply>,
+    cursor: u64 = 0u64,
+}
+
+priv fn seq_state_new(move replies: Vec<SeqReply>) -> std.sync.Shared<std.sync.Mutex<SeqState>> {
+    std.sync.Shared.new_mutex<SeqState>(SeqState {
+        replies: move replies,
+        cursor: 0u64,
+    })
+}
+
+// http.Client.Stub matches the first route on every call; this wrapper feeds one-shot replies
+// in order while preserving ClientStubCtrl request recording, chunking, and open_body_count().
+priv layer SeqHttp(move replies: Vec<SeqReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    let st: std.sync.Shared<std.sync.Mutex<SeqState>> = seq_state_new(move replies)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let next_opt: Option<SeqReply> = std.sync.Shared.with_mutex<SeqState, Option<SeqReply>>(
+            st,
+            |mut s: SeqState| -> Option<SeqReply> {
+                if s.cursor < s.replies.len() {
+                    let r = clone_seq_reply(s.replies[s.cursor])
+                    s.cursor += 1u64
+                    .Some(r)
+                } else {
+                    .None
+                }
+            },
+        )
+        http.ClientStubCtrl.clear_routes()
+        match next_opt {
+            .Some(r) => http.ClientStubCtrl.set_default_reply(.Some(make_stub_reply(r)))
+            .None => http.ClientStubCtrl.set_default_reply(.None)
+        }
+        http.Client.open(req)?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
     }
 }
 
@@ -94,7 +203,42 @@ priv fn req_body_text(req: http.ClientRequest) -> str {
     }
 }
 
-test "strict parsing fails fast on unknown provider and protocol" {
+priv fn parse_req_json(req: http.ClientRequest) -> std.json.Value {
+    let raw = req_body_text(req)
+    match try std.json.Value.parse(raw) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            .Null
+        }
+    }
+}
+
+priv fn json_get(v: std.json.Value, key: str) -> std.json.Value {
+    match try v.get(key) {
+        .Ok(child) => child
+        .Err(_) => {
+            assert false
+            .Null
+        }
+    }
+}
+
+priv fn json_at(v: std.json.Value, idx: u64) -> std.json.Value {
+    match try v.at(idx) {
+        .Ok(child) => child
+        .Err(_) => {
+            assert false
+            .Null
+        }
+    }
+}
+
+priv fn json_has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+
+test "strict parsing fails fast on unknown provider and decision protocol" {
     assert (aiconnect.ProviderKind.parse("openai")?) == .OpenAI
     assert (aiconnect.ProviderKind.parse("claude")?) == .Anthropic
     assert (aiconnect.ProviderKind.parse("gemini")?) == .Google
@@ -108,7 +252,7 @@ test "strict parsing fails fast on unknown provider and protocol" {
     assert bad_proto is .Err(.MissingConfig { .. })
 }
 
-test "Model.from_env resolves keys, aliases, base urls, and OpenRouter slashes" {
+test "Model.from_env resolves keys, aliases, base urls, and OpenRouter nested slashes" {
     let env = std.sys.EnvMap.from([
         ("OPENAI_API_KEY", "sk-oa"),
         ("OPENAI_BASE_URL", "https://proxy.openai.test/v1"),
@@ -131,7 +275,6 @@ test "Model.from_env resolves keys, aliases, base urls, and OpenRouter slashes" 
         assert gem.provider == .Google
         assert gem.model == "gemini-2.5-flash"
         assert gem.api_key == "gg-alias-key"
-        assert gem.capabilities.reasoning
 
         let ol = aiconnect.Model.ollama("qwen3:8b")?
         assert ol.provider == .Ollama
@@ -145,7 +288,7 @@ test "Model.from_env resolves keys, aliases, base urls, and OpenRouter slashes" 
     }
 }
 
-test "pre-flight fail-fast validation rejects invalid requests and unsupported caps" {
+test "pre-flight validation rejects invalid models, requests, and unsupported capabilities with zero HTTP I/O" {
     let compat_missing_url = try aiconnect.Model.new(.Compat, "m").build()
     assert compat_missing_url is .Err(.MissingConfig { .. })
 
@@ -153,9 +296,10 @@ test "pre-flight fail-fast validation rejects invalid requests and unsupported c
     assert missing_key is .Err(.MissingConfig { .. })
 
     let o3 = aiconnect.Model.new(.OpenAI, "o3-mini").with_api_key("sk-test").build()?
-    assert o3.capabilities.reasoning
-    assert !o3.capabilities.temperature
-    assert o3.capabilities.use_max_completion_tokens
+    let oa = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-test").build()?
+    let ant = aiconnect.Model.new(.Anthropic, "claude-sonnet-4").with_api_key("ak").build()?
+    let gem = aiconnect.Model.new(.Google, "gemini-2.5-flash").with_api_key("gk").build()?
+    let ol = aiconnect.Model.new(.Ollama, "qwen3:8b").build()?
 
     provide {
         http.Client.Stub(.empty()),
@@ -169,7 +313,7 @@ test "pre-flight fail-fast validation rejects invalid requests and unsupported c
         assert bad_temp_range is .Err(.InvalidRequest { .. })
 
         let bad_temp_cap = try aiconnect.generate_text(o3, aiconnect.GenerateRequest.prompt("hi").with_temperature(0.5))
-        assert bad_temp_cap is .Err(.Unsupported { .. })
+        assert bad_temp_cap is .Err(.Unsupported { capability: "temperature", .. })
 
         let zero_tokens = try aiconnect.generate_text(o3, aiconnect.GenerateRequest.prompt("hi").with_max_tokens(0))
         assert zero_tokens is .Err(.InvalidRequest { .. })
@@ -183,6 +327,12 @@ test "pre-flight fail-fast validation rejects invalid requests and unsupported c
         )
         assert bad_tool_json is .Err(.InvalidRequest { .. })
 
+        let orphan_choice = try aiconnect.generate_text(
+            oa,
+            aiconnect.GenerateRequest.prompt("hi").with_tool_choice(.Required),
+        )
+        assert orphan_choice is .Err(.InvalidRequest { .. })
+
         let bad_choice = try aiconnect.generate_text(
             o3,
             aiconnect.GenerateRequest.prompt("hi")
@@ -195,13 +345,104 @@ test "pre-flight fail-fast validation rejects invalid requests and unsupported c
             o3,
             aiconnect.GenerateRequest.prompt("hi").with_prompt_caching(true),
         )
-        assert bad_cache is .Err(.Unsupported { .. })
+        assert bad_cache is .Err(.Unsupported { capability: "prompt_caching", .. })
+
+        let img_req = aiconnect.GenerateRequest.from_messages([
+            aiconnect.Message.user_parts([
+                .Text("describe"),
+                .ImageUrl { url: "https://example.com/a.png" },
+            ]),
+        ])
+        let gem_img = try aiconnect.generate_text(gem, img_req.clone())
+        assert gem_img is .Err(.Unsupported { capability: "image_url", .. })
+        let ol_img = try aiconnect.generate_text(ol, img_req)
+        assert ol_img is .Err(.Unsupported { capability: "image_url", .. })
+
+        let ant_conflict = try aiconnect.generate_text(
+            ant,
+            aiconnect.GenerateRequest.prompt("hi").with_reasoning_effort("low").with_temperature(0.5),
+        )
+        assert ant_conflict is .Err(.InvalidRequest { .. })
+
+        let override_temp = try aiconnect.generate_text(
+            oa,
+            aiconnect.GenerateRequest.prompt("hi").with_model_override("o3-mini").with_temperature(0.3),
+        )
+        assert override_temp is .Err(.Unsupported { capability: "temperature", .. })
 
         assert http.ClientStubCtrl.request_count() == 0
     }
 }
 
-test "openai generate_text encodes max_completion_tokens, json_schema, and decodes usage details" {
+test "transport sends provider-specific auth headers, custom headers, and SSE Accept header" {
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#,
+        )
+        http.ClientStubCtrl.on_post(
+            "/v1/messages",
+            200,
+            r#"{"model":"claude-sonnet-4","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}"#,
+        )
+        http.ClientStubCtrl.on_post(
+            "/v1beta/models/gemini-2.5-flash:generateContent",
+            200,
+            r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}"#,
+        )
+        http.ClientStubCtrl.on_post(
+            "/api/chat",
+            200,
+            r#"{"model":"qwen3:8b","message":{"role":"assistant","content":"ok"},"done":true}"#,
+        )
+
+        let oa = aiconnect.Model.new(.OpenAI, "gpt-4o-mini")
+            .with_api_key("sk-oa")
+            .with_header("X-App", "narra")
+            .build()?
+        let ant = aiconnect.Model.new(.Anthropic, "claude-sonnet-4").with_api_key("ant-key").build()?
+        let gem = aiconnect.Model.new(.Google, "gemini-2.5-flash").with_api_key("gem-key").build()?
+        let ol = aiconnect.Model.new(.Ollama, "qwen3:8b").build()?
+
+        let _ = aiconnect.generate_text(oa, aiconnect.GenerateRequest.prompt("hi"))?
+        let _ = aiconnect.generate_text(ant, aiconnect.GenerateRequest.prompt("hi"))?
+        let _ = aiconnect.generate_text(gem, aiconnect.GenerateRequest.prompt("hi"))?
+        let _ = aiconnect.generate_text(ol, aiconnect.GenerateRequest.prompt("hi"))?
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 4
+        assert sent[0].headers.get("authorization") == .Some("Bearer sk-oa")
+        assert sent[0].headers.get("x-app") == .Some("narra")
+        assert sent[1].headers.get("x-api-key") == .Some("ant-key")
+        assert sent[1].headers.get("anthropic-version") == .Some("2023-06-01")
+        assert sent[2].headers.get("x-goog-api-key") == .Some("gem-key")
+        assert sent[3].headers.get("authorization") is .None
+    }
+
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        let oa = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-oa").build()?
+        let _ = aiconnect.stream_text(oa, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("accept") == .Some("text/event-stream")
+        assert sent[0].headers.get("authorization") == .Some("Bearer sk-oa")
+    }
+}
+
+test "openai encodes max_completion_tokens, model_override capabilities, strict/non-strict schemas, and decodes usage" {
     provide {
         http.Client.Stub(.empty()),
         std.sys.Clock.Fixed,
@@ -225,15 +466,36 @@ test "openai generate_text encodes max_completion_tokens, json_schema, and decod
         assert resp.response_messages.len() == 1
 
         let sent = http.ClientStubCtrl.requests()
-        let body = req_body_text(sent[0])
-        assert body.contains("\"max_completion_tokens\":512")
-        assert !body.contains("\"max_tokens\":")
-        assert body.contains("\"json_schema\"")
-        assert body.contains("\"strict\":true")
+        let body = parse_req_json(sent[0])
+        assert json_get(body, "max_completion_tokens").as_u64() == .Some(512u64)
+        assert !json_has(body, "max_tokens")
+        let rf = json_get(body, "response_format")
+        assert json_get(rf, "type").as_str() == .Some("json_schema")
+        assert json_get(json_get(rf, "json_schema"), "strict").as_bool() == .Some(true)
     }
-}
 
-test "openai generate_object marks optional schema as non-strict" {
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            r#"{"model":"o3-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#,
+        )
+        let oa = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk").build()?
+        let _ = aiconnect.generate_text(
+            oa,
+            aiconnect.GenerateRequest.prompt("hi").with_model_override("o3-mini").with_max_tokens(256),
+        )?
+        let sent = http.ClientStubCtrl.requests()
+        let body = parse_req_json(sent[0])
+        assert json_get(body, "model").as_str() == .Some("o3-mini")
+        assert json_get(body, "max_completion_tokens").as_u64() == .Some(256u64)
+        assert !json_has(body, "max_tokens")
+    }
+
     provide {
         http.Client.Stub(.empty()),
         std.sys.Clock.Fixed,
@@ -247,12 +509,13 @@ test "openai generate_object marks optional schema as non-strict" {
         assert card.note == ""
 
         let sent = http.ClientStubCtrl.requests()
-        let body = req_body_text(sent[0])
-        assert body.contains("\"strict\":false")
+        let body = parse_req_json(sent[0])
+        let js = json_get(json_get(body, "response_format"), "json_schema")
+        assert json_get(js, "strict").as_bool() == .Some(false)
     }
 }
 
-test "openai incremental sse streaming splits chunks and supports early cancel and BodyErr" {
+test "openai streaming handles chunked SSE, EOF flush without trailing newline, early cancel, inline ContextOverflow, and BodyErr" {
     let sse = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"there!\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":4,\"total_tokens\":9}}\n\ndata: [DONE]\n\n"
     provide {
         http.Client.Stub(.empty()),
@@ -281,11 +544,24 @@ test "openai incremental sse streaming splits chunks and supports early cancel a
         assert http.ClientStubCtrl.open_body_count() == 0
 
         let sent = http.ClientStubCtrl.requests()
-        let body = req_body_text(sent[0])
-        assert body.contains("\"include_usage\":true")
+        let body = parse_req_json(sent[0])
+        assert json_get(json_get(body, "stream_options"), "include_usage").as_bool() == .Some(true)
     }
 
-    // Early cancel must close the open HTTP body handle.
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let no_tail_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"stop\"}]}"
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, no_tail_sse)
+        let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-test").build()?
+        let resp = aiconnect.stream_text(model, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
+        assert resp.text == "tail"
+        assert resp.finish_reason == .Stop
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
     provide {
         http.Client.Stub(.empty()),
         std.sys.Clock.Fixed,
@@ -309,7 +585,19 @@ test "openai incremental sse streaming splits chunks and supports early cancel a
         assert http.ClientStubCtrl.open_body_count() == 0
     }
 
-    // Mid-stream BodyErr surfaces AiError.Transport and closes the body handle.
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let overflow_sse = "data: {\"error\":{\"message\":\"maximum context length exceeded\"}}\n\n"
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, overflow_sse)
+        let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-test").build()?
+        let ov_res = try aiconnect.stream_text(model, aiconnect.GenerateRequest.prompt("big"), |_| true)
+        assert ov_res is .Err(.ContextOverflow { .. })
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
     provide {
         http.Client.Stub(
             http.ClientStubConfig.empty().with_route(http.StubRoute {
@@ -332,7 +620,7 @@ test "openai incremental sse streaming splits chunks and supports early cancel a
     }
 }
 
-test "anthropic encodes tool_use history, prompt caching, schema tool-trick, and SSE tool_use" {
+test "anthropic encodes prompt caching, forced schema tool, tool_use history, and sparse-index SSE" {
     provide {
         http.Client.Stub(.empty()),
         std.sys.Clock.Fixed,
@@ -354,12 +642,14 @@ test "anthropic encodes tool_use history, prompt caching, schema tool-trick, and
         assert resp.finish_reason == .Stop
 
         let sent = http.ClientStubCtrl.requests()
-        let body = req_body_text(sent[0])
-        assert body.contains("\"cache_control\":{\"type\":\"ephemeral\"}")
-        assert body.contains("\"tool_choice\":{\"type\":\"tool\",\"name\":\"strict_card\"}")
+        let body = parse_req_json(sent[0])
+        let sys0 = json_at(json_get(body, "system"), 0)
+        assert json_get(json_get(sys0, "cache_control"), "type").as_str() == .Some("ephemeral")
+        let tc = json_get(body, "tool_choice")
+        assert json_get(tc, "type").as_str() == .Some("tool")
+        assert json_get(tc, "name").as_str() == .Some("strict_card")
     }
 
-    // Verify assistant tool_use serialization in multi-turn history.
     provide {
         http.Client.Stub(.empty()),
         std.sys.Clock.Fixed,
@@ -376,13 +666,16 @@ test "anthropic encodes tool_use history, prompt caching, schema tool-trick, and
         ]
         let _ = aiconnect.generate_text(model, aiconnect.GenerateRequest.from_messages(move msgs))?
         let sent = http.ClientStubCtrl.requests()
-        let body = req_body_text(sent[0])
-        assert body.contains("\"type\":\"tool_use\"")
-        assert body.contains("\"id\":\"tu_9\"")
-        assert body.contains("\"type\":\"tool_result\"")
+        let body = parse_req_json(sent[0])
+        let wire_msgs = json_get(body, "messages")
+        let asst_block = json_at(json_get(json_at(wire_msgs, 1), "content"), 0)
+        assert json_get(asst_block, "type").as_str() == .Some("tool_use")
+        assert json_get(asst_block, "id").as_str() == .Some("tu_9")
+        let tool_block = json_at(json_get(json_at(wire_msgs, 2), "content"), 0)
+        assert json_get(tool_block, "type").as_str() == .Some("tool_result")
+        assert json_get(tool_block, "tool_use_id").as_str() == .Some("tu_9")
     }
 
-    // Verify Anthropic incremental SSE with text at index 0 and tool_use at index 1 (sparse index).
     let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":0}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checking...\"}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_7\",\"name\":\"lookup\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\":\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"tree\\\"}\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
     provide {
         http.Client.Stub(.empty()),
@@ -405,7 +698,7 @@ test "anthropic encodes tool_use history, prompt caching, schema tool-trick, and
     }
 }
 
-test "google gemini supports tools, responseSchema stripping, thinking parts, and SSE" {
+test "google gemini strips unsupported schema keywords, decodes thoughts and function calls, and streams SSE" {
     provide {
         http.Client.Stub(.empty()),
         std.sys.Clock.Fixed,
@@ -427,11 +720,14 @@ test "google gemini supports tools, responseSchema stripping, thinking parts, an
         assert resp.usage.cache_read_tokens == 4
 
         let sent = http.ClientStubCtrl.requests()
-        let body = req_body_text(sent[0])
-        assert body.contains("\"functionDeclarations\"")
-        assert body.contains("\"allowedFunctionNames\":[\"lookup\"]")
-        assert body.contains("\"responseSchema\"")
-        assert !body.contains("\"additionalProperties\"")
+        let body = parse_req_json(sent[0])
+        let decl = json_at(json_get(json_at(json_get(body, "tools"), 0), "functionDeclarations"), 0)
+        assert json_get(decl, "name").as_str() == .Some("lookup")
+        let allowed = json_get(json_get(json_get(body, "toolConfig"), "functionCallingConfig"), "allowedFunctionNames")
+        assert json_at(allowed, 0).as_str() == .Some("lookup")
+        let schema = json_get(json_get(body, "generationConfig"), "responseSchema")
+        assert json_get(schema, "type").as_str() == .Some("object")
+        assert !json_has(schema, "additionalProperties")
     }
 
     provide {
@@ -451,7 +747,7 @@ test "google gemini supports tools, responseSchema stripping, thinking parts, an
     }
 }
 
-test "ollama supports tools, native schema format, and incremental ndjson streaming" {
+test "ollama encodes tools, native format schema, merged ToolResult ordering, and streams NDJSON" {
     provide {
         http.Client.Stub(.empty()),
         std.sys.Clock.Fixed,
@@ -472,9 +768,40 @@ test "ollama supports tools, native schema format, and incremental ndjson stream
         assert resp.usage.total_tokens == 13
 
         let sent = http.ClientStubCtrl.requests()
-        let body = req_body_text(sent[0])
-        assert body.contains("\"tools\":[")
-        assert body.contains("\"format\":{\"type\":\"object\"")
+        let body = parse_req_json(sent[0])
+        assert json_get(json_get(json_at(json_get(body, "tools"), 0), "function"), "name").as_str() == .Some("lookup")
+        assert json_get(json_get(body, "format"), "type").as_str() == .Some("object")
+    }
+
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        http.ClientStubCtrl.on_post(
+            "/api/chat",
+            200,
+            r#"{"model":"qwen3:8b","message":{"role":"assistant","content":"summary"},"done":true}"#,
+        )
+        let model = aiconnect.Model.new(.Ollama, "qwen3:8b").build()?
+        let merged_msgs: Vec<aiconnect.Message> = [
+            aiconnect.Message.user("search"),
+            aiconnect.Message.assistant_parts([
+                .ToolCall(aiconnect.ToolCall { id: "c1", name: "lookup", arguments_json: "{\"query\":\"x\"}" }),
+            ]),
+            aiconnect.Message.tool("c1", "lookup", "result-value"),
+            aiconnect.Message.user("summarize"),
+        ]
+        let _ = aiconnect.generate_text(model, aiconnect.GenerateRequest.from_messages(move merged_msgs))?
+        let sent = http.ClientStubCtrl.requests()
+        let wire_msgs = json_get(parse_req_json(sent[0]), "messages")
+        let tool_msg = json_at(wire_msgs, 2)
+        let user_msg = json_at(wire_msgs, 3)
+        assert json_get(tool_msg, "role").as_str() == .Some("tool")
+        assert json_get(tool_msg, "tool_name").as_str() == .Some("lookup")
+        assert json_get(tool_msg, "content").as_str() == .Some("result-value")
+        assert json_get(user_msg, "role").as_str() == .Some("user")
+        assert json_get(user_msg, "content").as_str() == .Some("summarize")
     }
 
     provide {
@@ -494,23 +821,163 @@ test "ollama supports tools, native schema format, and incremental ndjson stream
     }
 }
 
-test "generate_object extracts fenced json, repairs once, and fails fast on GenerationBlocked" {
+test "retry recovers after 429 retry-after-ms and clamped retry-after, exhausts 503, and never retries ContextOverflow" {
+    let ok_body = r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#
+
+    // 429 with retry-after-ms: 250 -> exact 250ms sleep -> 200 OK with attempts == 2.
     provide {
         http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply {
+                status: 429,
+                body: r#"{"error":{"message":"rate limited"}}"#,
+                headers: [("retry-after-ms", "250")],
+            },
+            SeqReply { status: 200, body: ok_body.clone() },
+        ]),
+        std.sys.Clock.Test,
+        aiconnect.Ai.Live,
+    } {
+        std.sys.Clock.TestControl.reset()
+        let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini")
+            .with_api_key("sk-test")
+            .with_max_retries(2)
+            .with_retry_base_ms(500)
+            .with_max_retry_ms(1000)
+            .build()?
+        let resp = aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("hi"))?
+        assert resp.text == "ok"
+        assert resp.attempts == 2
+        assert http.ClientStubCtrl.request_count() == 2
+        assert std.sys.Clock.TestControl.reading() == 250_000_000u64
+    }
+
+    // 429 with retry-after: 5 clamped to max_retry_ms: 800 -> exact 800ms sleep -> 200 OK.
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply {
+                status: 429,
+                body: r#"{"error":{"message":"rate limited"}}"#,
+                headers: [("retry-after", "5")],
+            },
+            SeqReply { status: 200, body: ok_body },
+        ]),
+        std.sys.Clock.Test,
+        aiconnect.Ai.Live,
+    } {
+        std.sys.Clock.TestControl.reset()
+        let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini")
+            .with_api_key("sk-test")
+            .with_max_retries(1)
+            .with_retry_base_ms(100)
+            .with_max_retry_ms(800)
+            .build()?
+        let resp = aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("hi"))?
+        assert resp.text == "ok"
+        assert resp.attempts == 2
+        assert http.ClientStubCtrl.request_count() == 2
+        assert std.sys.Clock.TestControl.reading() == 800_000_000u64
+    }
+
+    // Repeated 503 exhausts retries after sleeping backoff.
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Test,
+        aiconnect.Ai.Live,
+    } {
+        std.sys.Clock.TestControl.reset()
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 503, r#"{"error":{"message":"overloaded"}}"#)
+        let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini")
+            .with_api_key("sk-test")
+            .with_max_retries(1)
+            .with_retry_base_ms(500)
+            .with_max_retry_ms(1000)
+            .build()?
+        let res = try aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("hi"))
+        assert res is .Err(.Http { status: 503, retryable: true, .. })
+        assert http.ClientStubCtrl.request_count() == 2
+        assert std.sys.Clock.TestControl.reading() >= 500_000_000u64
+    }
+
+    // ContextOverflow fails immediately with 1 attempt and 0ms sleep.
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Test,
+        aiconnect.Ai.Live,
+    } {
+        std.sys.Clock.TestControl.reset()
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            400,
+            r#"{"error":{"message":"context_length_exceeded: prompt is too long"}}"#,
+        )
+        let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-test").with_max_retries(3).build()?
+        let res = try aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("huge"))
+        assert res is .Err(.ContextOverflow { .. })
+        assert http.ClientStubCtrl.request_count() == 1
+        assert std.sys.Clock.TestControl.reading() == 0u64
+    }
+}
+
+test "stream_text retries pre-header 503 with backoff and closes discarded error body" {
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 503, body: r#"{"error":{"message":"overloaded"}}"# },
+            SeqReply {
+                status: 200,
+                body: "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            },
+        ]),
+        std.sys.Clock.Test,
+        aiconnect.Ai.Live,
+    } {
+        std.sys.Clock.TestControl.reset()
+        let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini")
+            .with_api_key("sk-test")
+            .with_max_retries(1)
+            .with_retry_base_ms(300)
+            .with_max_retry_ms(1000)
+            .build()?
+        let resp = aiconnect.stream_text(model, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
+        assert resp.text == "recovered"
+        assert http.ClientStubCtrl.request_count() == 2
+        assert std.sys.Clock.TestControl.reading() >= 300_000_000u64
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "generate_object extracts fenced/prose/nested JSON, repairs once, fails DecodeFailed on bad repair, and blocks on ContentFilter/Length" {
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply {
+                status: 200,
+                body: r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"```json\n{\"title\":\"Lens\",\"question\":\"What does this hold?\"}\n```"}}]}"#,
+            },
+            SeqReply {
+                status: 200,
+                body: r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Here is the card:\n{\"title\":\"Brace } inside\",\"question\":\"Nested {x}?\"}\nThanks."}}]}"#,
+            },
+        ]),
         std.sys.Clock.Fixed,
         aiconnect.Ai.Live,
     } {
-        let reply = r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"```json\n{\"title\":\"Lens\",\"question\":\"What does this hold?\"}\n```"}}]}"#
-        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, reply)
         let model = aiconnect.Model.new(.Compat, "gpt-4o-mini").with_base_url("http://127.0.0.1:8080/v1").build()?
-        let (card, resp) = aiconnect.generate_object<StrictCard>(model, aiconnect.GenerateRequest.prompt("generate"))?
-        assert card.title == "Lens"
-        assert card.question == "What does this hold?"
-        assert resp.attempts == 1
+        let (fenced, r1) = aiconnect.generate_object<StrictCard>(model, aiconnect.GenerateRequest.prompt("generate"))?
+        assert fenced.title == "Lens"
+        assert fenced.question == "What does this hold?"
+        assert r1.attempts == 1
+
+        let (prose, r2) = aiconnect.generate_object<StrictCard>(model, aiconnect.GenerateRequest.prompt("generate"))?
+        assert prose.title == "Brace } inside"
+        assert prose.question == "Nested {x}?"
+        assert r2.attempts == 1
     }
 
-    // 1-shot repair retry using Ai.Stub.
     let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-test").build()?
+
     provide {
         aiconnect.Ai.Stub([
             .Text("{bad json"),
@@ -523,11 +990,33 @@ test "generate_object extracts fenced json, repairs once, and fails fast on Gene
         assert resp.attempts == 2
         let recorded = aiconnect.AiStubCtrl.calls()
         assert recorded.len() == 2
-        let repair_prompt_text = aiconnect.Message.text(recorded[1].1.messages[2])
-        assert repair_prompt_text.contains("failed JSON decoding")
+        assert aiconnect.Message.text(recorded[1].1.messages[2]).contains("failed JSON decoding")
     }
 
-    // Fail fast on ContentFilter without wasting a repair call.
+    provide {
+        aiconnect.Ai.Stub([
+            .Text("{bad json"),
+            .Text(r#"{"title":"Custom","question":"Worked?"}"#),
+        ]),
+    } {
+        let req = aiconnect.GenerateRequest.prompt("generate").with_repair_prompt("Fix JSON strictly.")
+        let (card, _) = aiconnect.generate_object<StrictCard>(model, req)?
+        assert card.title == "Custom"
+        let recorded = aiconnect.AiStubCtrl.calls()
+        assert aiconnect.Message.text(recorded[1].1.messages[2]) == "Fix JSON strictly."
+    }
+
+    provide {
+        aiconnect.Ai.Stub([
+            .Text("{bad json"),
+            .Text("still not json"),
+        ]),
+    } {
+        let res = try aiconnect.generate_object<StrictCard>(model, aiconnect.GenerateRequest.prompt("generate"))
+        assert res is .Err(.DecodeFailed { raw: "still not json", .. })
+        assert aiconnect.AiStubCtrl.call_count() == 2
+    }
+
     provide {
         aiconnect.Ai.Stub([
             .Response(aiconnect.GenerateResponse {
@@ -542,38 +1031,83 @@ test "generate_object extracts fenced json, repairs once, and fails fast on Gene
         assert blocked is .Err(.GenerationBlocked { reason: .ContentFilter, .. })
         assert aiconnect.AiStubCtrl.call_count() == 1
     }
-}
-
-test "run_tools handles multi-step loops, Pause interrupts, MaxStepsExceeded, and normalization" {
-    let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-test").build()?
 
     provide {
         aiconnect.Ai.Stub([
             .Response(aiconnect.GenerateResponse {
-                text: "",
-                tool_calls: [aiconnect.ToolCall { id: "c1", name: "lookup", arguments_json: "{\"query\":\"arc\"}" }],
-                usage: aiconnect.Usage { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
-                finish_reason: .ToolCalls,
-                model: "gpt-4o-mini",
-                provider: "openai",
-            }),
-            .Response(aiconnect.GenerateResponse {
-                text: "Answer from tool",
-                usage: aiconnect.Usage { input_tokens: 12, output_tokens: 5, total_tokens: 17 },
-                finish_reason: .Stop,
+                text: "{\"title\":\"trunc",
+                finish_reason: .Length,
                 model: "gpt-4o-mini",
                 provider: "openai",
             }),
         ]),
     } {
-        let resp = aiconnect.run_tools(model, aiconnect.GenerateRequest.prompt("ask"), 3, |call| {
-            assert call.name == "lookup"
-            .Output("arc summary")
+        let truncated = try aiconnect.generate_object<StrictCard>(model, aiconnect.GenerateRequest.prompt("generate"))
+        assert truncated is .Err(.GenerationBlocked { reason: .Length, .. })
+        assert aiconnect.AiStubCtrl.call_count() == 1
+    }
+}
+
+test "run_tools executes multi-step Anthropic loop with thinking signature replay and ToolOutcome.Error over HTTP" {
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply {
+                status: 200,
+                body: r#"{"model":"claude-sonnet-4","stop_reason":"tool_use","content":[{"type":"thinking","thinking":"plan step","signature":"sig_abc123"},{"type":"tool_use","id":"tu_1","name":"lookup","input":{"query":"root"}},{"type":"tool_use","id":"tu_2","name":"fail_tool","input":{}}],"usage":{"input_tokens":10,"output_tokens":5}}"#,
+            },
+            SeqReply {
+                status: 200,
+                body: r#"{"model":"claude-sonnet-4","stop_reason":"end_turn","content":[{"type":"text","text":"Final answer"}],"usage":{"input_tokens":12,"output_tokens":4}}"#,
+            },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let model = aiconnect.Model.new(.Anthropic, "claude-sonnet-4").with_api_key("ant-test").build()?
+        let req = aiconnect.GenerateRequest.prompt("find root")
+            .with_tool(aiconnect.ToolDef.of<LookupArgs>("lookup", "Search"))
+        let resp = aiconnect.run_tools(model, req, 3, |call| {
+            match call.name {
+                "lookup" => .Output("found")
+                _ => .Error("boom")
+            }
         })?
-        assert resp.text == "Answer from tool"
+        assert resp.text == "Final answer"
         assert resp.steps == 2
         assert resp.usage.total_tokens == 31
         assert resp.response_messages.len() == 3
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        let turn2 = parse_req_json(sent[1])
+        let wire_msgs = json_get(turn2, "messages")
+        let asst_content = json_get(json_at(wire_msgs, 1), "content")
+        let think_block = json_at(asst_content, 0)
+        assert json_get(think_block, "type").as_str() == .Some("thinking")
+        assert json_get(think_block, "signature").as_str() == .Some("sig_abc123")
+
+        let tool_content = json_get(json_at(wire_msgs, 2), "content")
+        let tr_ok = json_at(tool_content, 0)
+        let tr_err = json_at(tool_content, 1)
+        assert json_get(tr_ok, "tool_use_id").as_str() == .Some("tu_1")
+        assert json_get(tr_ok, "content").as_str() == .Some("found")
+        assert !json_has(tr_ok, "is_error")
+        assert json_get(tr_err, "tool_use_id").as_str() == .Some("tu_2")
+        assert json_get(tr_err, "content").as_str() == .Some("boom")
+        assert json_get(tr_err, "is_error").as_bool() == .Some(true)
+    }
+}
+
+test "run_tools handles Pause interrupts, MaxStepsExceeded, zero max_steps, and orphan tool normalization" {
+    let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-test").build()?
+
+    provide {
+        aiconnect.Ai.Stub([]),
+    } {
+        let zero = try aiconnect.run_tools(model, aiconnect.GenerateRequest.prompt("nope"), 0, |_| .Output("ok"))
+        assert zero is .Err(.InvalidRequest { .. })
+        assert aiconnect.AiStubCtrl.call_count() == 0
     }
 
     provide {
@@ -608,7 +1142,6 @@ test "run_tools handles multi-step loops, Pause interrupts, MaxStepsExceeded, an
         assert err is .Err(.MaxStepsExceeded { steps: 1 })
     }
 
-    // normalize_tool_messages injects aborted ToolResult for orphan ToolCall and merges roles.
     let history: Vec<aiconnect.Message> = [
         aiconnect.Message.user("start"),
         aiconnect.Message.assistant_parts([
@@ -631,58 +1164,7 @@ test "run_tools handles multi-step loops, Pause interrupts, MaxStepsExceeded, an
     assert saw_orphan
 }
 
-test "retry helpers parse retry-after-ms, detect context overflow, and sleep via Clock" {
-    assert aiconnect.retry.is_retryable_status(408)
-    assert aiconnect.retry.is_retryable_status(429)
-    assert aiconnect.retry.is_retryable_status(500)
-    assert aiconnect.retry.is_retryable_status(503)
-    assert !aiconnect.retry.is_retryable_status(400)
-    assert aiconnect.retry.is_context_overflow("This model's maximum context length is 128000 tokens.")
-    assert aiconnect.retry.is_capacity_message("Model overloaded, try again")
-    assert aiconnect.retry.parse_retry_after_ms(.Some("250"), .Some("5"), 1200) == .Some(250)
-    assert aiconnect.retry.parse_retry_after_ms(.None, .Some("5"), 1200) == .Some(1200)
-    assert aiconnect.retry.backoff_ms(0, 700, 1200, .None) == 700
-    assert aiconnect.retry.backoff_ms(2, 700, 1200, .None) == 1200
-
-    // ContextOverflow must fail fast with 1 attempt and zero retries.
-    provide {
-        http.Client.Stub(.empty()),
-        std.sys.Clock.Test,
-        aiconnect.Ai.Live,
-    } {
-        http.ClientStubCtrl.on_post(
-            "/v1/chat/completions",
-            400,
-            r#"{"error":{"message":"context_length_exceeded: prompt is too long"}}"#,
-        )
-        let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-test").with_max_retries(3).build()?
-        let res = try aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("huge"))
-        assert res is .Err(.ContextOverflow { .. })
-        assert http.ClientStubCtrl.request_count() == 1
-    }
-
-    // Retryable 503 advances Clock.Test via real backoff sleep.
-    provide {
-        http.Client.Stub(.empty()),
-        std.sys.Clock.Test,
-        aiconnect.Ai.Live,
-    } {
-        std.sys.Clock.TestControl.reset()
-        http.ClientStubCtrl.on_post("/v1/chat/completions", 503, r#"{"error":{"message":"overloaded"}}"#)
-        let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini")
-            .with_api_key("sk-test")
-            .with_max_retries(1)
-            .with_retry_base_ms(500)
-            .with_max_retry_ms(1000)
-            .build()?
-        let res = try aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("hi"))
-        assert res is .Err(.Http { status: 503, retryable: true, .. })
-        assert http.ClientStubCtrl.request_count() == 2
-        assert std.sys.Clock.TestControl.reading() >= 500_000_000u64
-    }
-}
-
-test "composable Ai.Fallback, Ai.Log, and Ai.Stub layers work without http.Client" {
+test "Ai.Fallback and Ai.Log emit structured fields on success and failure for unary and stream calls" {
     let primary = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-p").build()?
     let backup = aiconnect.Model.new(.Google, "gemini-2.5-flash").with_api_key("gk-b").build()?
 
@@ -691,7 +1173,13 @@ test "composable Ai.Fallback, Ai.Log, and Ai.Stub layers work without http.Clien
         LogCapture,
         aiconnect.Ai.Stub([
             .Err(.Http { status: 503, provider: "openai", message: "down", retryable: true, retry_after_ms: .None }),
-            .Text("Backup OK"),
+            .Response(aiconnect.GenerateResponse {
+                text: "Backup OK",
+                usage: aiconnect.Usage { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+                finish_reason: .Stop,
+                model: "gemini-2.5-flash",
+                provider: "google",
+            }),
         ]),
         aiconnect.Ai.Fallback(backup),
         aiconnect.Ai.Log,
@@ -700,48 +1188,163 @@ test "composable Ai.Fallback, Ai.Log, and Ai.Stub layers work without http.Clien
         assert resp.text == "Backup OK"
         assert resp.used_fallback
         assert aiconnect.AiStubCtrl.call_count() == 2
-        assert LogCaptureCtrl.count() == 1
-        assert LogCaptureCtrl.last_msg() == "aiconnect.generate"
+
+        let logs = LogCaptureCtrl.entries()
+        assert logs.len() == 1
+        assert logs[0].level == .Info
+        assert logs[0].msg == "aiconnect.generate"
+        assert log_field(logs[0], "provider") == .Some("openai")
+        assert log_field(logs[0], "model") == .Some("gpt-4o-mini")
+        assert log_field(logs[0], "input_tokens") == .Some("10")
+        assert log_field(logs[0], "output_tokens") == .Some("4")
+        assert log_field(logs[0], "used_fallback") == .Some("true")
     }
 
-    // Non-eligible error (ContextOverflow) must NOT trigger fallback.
     provide {
+        std.sys.Clock.Fixed,
+        LogCapture,
         aiconnect.Ai.Stub([
             .Err(.ContextOverflow { message: "too long", raw: "" }),
             .Text("Should not run"),
         ]),
         aiconnect.Ai.Fallback(backup),
+        aiconnect.Ai.Log,
     } {
         let res = try aiconnect.generate_text(primary, aiconnect.GenerateRequest.prompt("hello"))
         assert res is .Err(.ContextOverflow { .. })
         assert aiconnect.AiStubCtrl.call_count() == 1
+
+        let logs = LogCaptureCtrl.entries()
+        assert logs.len() == 1
+        assert logs[0].level == .Warn
+        assert logs[0].msg == "aiconnect.generate.failed"
+        assert log_field(logs[0], "provider") == .Some("openai")
+        assert log_field(logs[0], "model") == .Some("gpt-4o-mini")
+        match log_field(logs[0], "error") {
+            .Some(err_str) => assert !err_str.is_empty()
+            .None => assert false
+        }
+    }
+
+    provide {
+        std.sys.Clock.Fixed,
+        LogCapture,
+        aiconnect.Ai.Stub([
+            .Err(.Http { status: 503, provider: "openai", message: "down", retryable: true, retry_after_ms: .None }),
+            .Text("fallback stream"),
+        ]),
+        aiconnect.Ai.Fallback(backup),
+        aiconnect.Ai.Log,
+    } {
+        let resp = aiconnect.stream_text(primary, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
+        assert resp.text == "fallback stream"
+        assert resp.used_fallback
+
+        let logs = LogCaptureCtrl.entries()
+        assert logs.len() == 1
+        assert logs[0].level == .Info
+        assert logs[0].msg == "aiconnect.stream.open"
+        assert log_field(logs[0], "provider") == .Some("openai")
+        assert log_field(logs[0], "model") == .Some("gpt-4o-mini")
+    }
+
+    provide {
+        std.sys.Clock.Fixed,
+        LogCapture,
+        aiconnect.Ai.Stub([
+            .Err(.ContextOverflow { message: "too long", raw: "" }),
+            .Text("Should not run"),
+        ]),
+        aiconnect.Ai.Fallback(backup),
+        aiconnect.Ai.Log,
+    } {
+        let res = try aiconnect.stream_text(primary, aiconnect.GenerateRequest.prompt("hi"), |_| true)
+        assert res is .Err(.ContextOverflow { .. })
+        assert aiconnect.AiStubCtrl.call_count() == 1
+
+        let logs = LogCaptureCtrl.entries()
+        assert logs.len() == 1
+        assert logs[0].level == .Warn
+        assert logs[0].msg == "aiconnect.stream.failed"
+        match log_field(logs[0], "error") {
+            .Some(err_str) => assert !err_str.is_empty()
+            .None => assert false
+        }
     }
 }
 
-test "decision triage validates inputs, uses English defaults, supports override and fallback" {
+test "Ai.Live reuses stream slots across sequential streams and rejects cross-instance StreamHandles" {
+    let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-test").build()?
+
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply {
+                status: 200,
+                body: "data: {\"choices\":[{\"delta\":{\"content\":\"first\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            },
+            SeqReply {
+                status: 200,
+                body: "data: {\"choices\":[{\"delta\":{\"content\":\"second\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let r1 = aiconnect.stream_text(model, aiconnect.GenerateRequest.prompt("one"), |_| true)?
+        let r2 = aiconnect.stream_text(model, aiconnect.GenerateRequest.prompt("two"), |_| true)?
+        assert r1.text == "first"
+        assert r2.text == "second"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Fixed,
+    } {
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+        )
+        provide {
+            aiconnect.Ai.Live,
+        } {
+            let h = aiconnect.Ai.open_stream(model, aiconnect.GenerateRequest.prompt("hi"))?
+            defer aiconnect.Ai.close_stream(move h)
+            provide {
+                aiconnect.Ai.Live,
+            } {
+                let bad = try aiconnect.Ai.next_event(mut h)
+                assert bad is .Err(.InvalidRequest { .. })
+            }
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    provide {
+        aiconnect.Ai.Stub([.Text("stubbed")]),
+    } {
+        let h = aiconnect.Ai.open_stream(model, aiconnect.GenerateRequest.prompt("hi"))?
+        defer aiconnect.Ai.close_stream(move h)
+        provide {
+            http.Client.Stub(.empty()),
+            std.sys.Clock.Fixed,
+            aiconnect.Ai.Live,
+        } {
+            let bad = try aiconnect.Ai.next_event(mut h)
+            assert bad is .Err(.InvalidRequest { .. })
+        }
+    }
+}
+
+test "decide covers all 5 protocols end-to-end, OpenAIJson overrides, probability clamping, invalid responses, and fallback rules" {
     let qs: Vec<aiconnect.DecisionQuestion> = [
         aiconnect.DecisionQuestion { key: "direct_risk", text: "Is there direct risk?" },
         aiconnect.DecisionQuestion { key: "divert", text: "Suggest diversion?" },
     ]
-    let encoded_default = aiconnect.decision.encode_request(
-        aiconnect.DecisionConfig { protocol: .OpenAIJson, base_url: "https://api.openai.com" },
-        "{\"speech\":\"test\"}",
-        qs,
-    )
-    assert encoded_default.contains("Evaluate each question")
-    let encoded_custom = aiconnect.decision.encode_request(
-        aiconnect.DecisionConfig {
-            protocol: .OpenAIJson,
-            base_url: "https://api.openai.com",
-            instructions_override: "Custom instructions",
-            system_override: "Custom system",
-        },
-        "{\"speech\":\"test\"}",
-        qs,
-    )
-    assert encoded_custom.contains("Custom instructions")
-    assert encoded_custom.contains("Custom system")
 
+    // Validation fails immediately with zero HTTP requests.
     provide {
         http.Client.Stub(.empty()),
         std.sys.Clock.Fixed,
@@ -754,6 +1357,83 @@ test "decision triage validates inputs, uses English defaults, supports override
         )
         assert bad_empty is .Err(.InvalidRequest { .. })
 
+        let fb = aiconnect.DecisionConfig {
+            protocol: .SystemOne,
+            base_url: "https://fallback.local",
+        }
+        let no_fb = try aiconnect.decide(
+            aiconnect.DecisionConfig { protocol: .GeminiDecisions, base_url: "" },
+            .Some(fb),
+            "{}",
+            qs,
+        )
+        assert no_fb is .Err(.MissingConfig { .. })
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+
+    // OpenAIJson end-to-end with default English prompt and probability clamping [-0.2->0.0, 1.7->1.0].
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Fixed,
+    } {
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"answers\":{\"direct_risk\":-0.2,\"divert\":1.7}}"}}]}"#,
+        )
+        let cfg = aiconnect.DecisionConfig {
+            protocol: .OpenAIJson,
+            base_url: "https://api.openai.com",
+            api_key: "sk-oa",
+        }
+        let res = aiconnect.decide(cfg, .None, "{\"speech\":\"test\"}", qs)?
+        assert res.prob("direct_risk") == 0.0
+        assert res.prob("divert") == 1.0
+        assert res.protocol == "openai-json"
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("authorization") == .Some("Bearer sk-oa")
+        let body = parse_req_json(sent[0])
+        assert json_get(json_get(body, "response_format"), "type").as_str() == .Some("json_object")
+        let wire_msgs = json_get(body, "messages")
+        assert json_get(json_at(wire_msgs, 0), "role").as_str() == .Some("system")
+        match json_get(json_at(wire_msgs, 1), "content").as_str() {
+            .Some(user_prompt) => assert user_prompt.contains("Evaluate each question")
+            .None => assert false
+        }
+    }
+
+    // OpenAIJson custom instructions_override and system_override via decide().
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Fixed,
+    } {
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"answers\":{\"direct_risk\":0.5,\"divert\":0.2}}"}}]}"#,
+        )
+        let cfg = aiconnect.DecisionConfig {
+            protocol: .OpenAIJson,
+            base_url: "https://api.openai.com",
+            instructions_override: "Custom instructions",
+            system_override: "Custom system",
+        }
+        let _ = aiconnect.decide(cfg, .None, "{\"speech\":\"test\"}", qs)?
+        let sent = http.ClientStubCtrl.requests()
+        let wire_msgs = json_get(parse_req_json(sent[0]), "messages")
+        assert json_get(json_at(wire_msgs, 0), "content").as_str() == .Some("Custom system")
+        match json_get(json_at(wire_msgs, 1), "content").as_str() {
+            .Some(user_prompt) => assert user_prompt.starts_with("Custom instructions")
+            .None => assert false
+        }
+    }
+
+    // GeminiDecisions primary, and SystemOne fallback on 503.
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Fixed,
+    } {
         http.ClientStubCtrl.on_post(
             "/v1beta/decisions",
             200,
@@ -795,146 +1475,9 @@ test "decision triage validates inputs, uses English defaults, supports override
         assert res.used_fallback
         assert res.prob("direct_risk") == 0.25
     }
-}
 
-test "json extract_json_payload handles prose around object" {
-    let raw = "Here is the result:\n{\"ok\":true,\"nested\":{\"a\":1}}\nThanks."
-    assert aiconnect.json.extract_json_payload(raw) == "{\"ok\":true,\"nested\":{\"a\":1}}"
-}
-
-test "anthropic preserves thinking signature in response_messages for multi-turn replay" {
-    let raw = r#"{"model":"claude-sonnet-4","stop_reason":"tool_use","content":[{"type":"thinking","thinking":"plan step","signature":"sig_abc123"},{"type":"tool_use","id":"tu_1","name":"lookup","input":{"query":"root"}}],"usage":{"input_tokens":10,"output_tokens":5}}"#
-    let resp = aiconnect.anthropic.decode_response(raw, "claude-sonnet-4")?
-    assert resp.reasoning == "plan step"
-    assert resp.response_messages.len() == 1
-    let follow = aiconnect.GenerateRequest.from_messages([
-        aiconnect.Message.user("find root"),
-        resp.response_messages[0].clone(),
-        aiconnect.Message.tool("tu_1", "lookup", "found"),
-    ])
-    let caps = aiconnect.ModelCapabilities.for_model(.Anthropic, "claude-sonnet-4")
-    let encoded = aiconnect.anthropic.encode_request("claude-sonnet-4", caps, follow, false)
-    assert encoded.contains("\"type\":\"thinking\"")
-    assert encoded.contains("\"signature\":\"sig_abc123\"")
-}
-
-test "gap fixes: ImageUrl, Anthropic thinking+temp, tool_choice, model_override caps" {
-    provide {
-        http.Client.Stub(.empty()),
-        std.sys.Clock.Fixed,
-        aiconnect.Ai.Live,
-    } {
-        let gem = aiconnect.Model.new(.Google, "gemini-2.5-flash").with_api_key("gk").build()?
-        let ol = aiconnect.Model.new(.Ollama, "qwen3:8b").build()?
-        let img_req = aiconnect.GenerateRequest.from_messages([
-            aiconnect.Message.user_parts([
-                .Text("describe"),
-                .ImageUrl { url: "https://example.com/a.png" },
-            ]),
-        ])
-        let gem_img = try aiconnect.generate_text(gem, img_req.clone())
-        assert gem_img is .Err(.Unsupported { capability: "image_url", .. })
-        let ol_img = try aiconnect.generate_text(ol, img_req)
-        assert ol_img is .Err(.Unsupported { capability: "image_url", .. })
-
-        let ant = aiconnect.Model.new(.Anthropic, "claude-sonnet-4").with_api_key("ak").build()?
-        let ant_conflict = try aiconnect.generate_text(
-            ant,
-            aiconnect.GenerateRequest.prompt("hi").with_reasoning_effort("low").with_temperature(0.5),
-        )
-        assert ant_conflict is .Err(.InvalidRequest { .. })
-
-        let oa = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk").build()?
-        let orphan_choice = try aiconnect.generate_text(
-            oa,
-            aiconnect.GenerateRequest.prompt("hi").with_tool_choice(.Required),
-        )
-        assert orphan_choice is .Err(.InvalidRequest { .. })
-
-        let override_temp = try aiconnect.generate_text(
-            oa,
-            aiconnect.GenerateRequest.prompt("hi").with_model_override("o3-mini").with_temperature(0.3),
-        )
-        assert override_temp is .Err(.Unsupported { capability: "temperature", .. })
-        assert http.ClientStubCtrl.request_count() == 0
-
-        http.ClientStubCtrl.on_post(
-            "/v1/chat/completions",
-            200,
-            r#"{"model":"o3-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#,
-        )
-        let _ = aiconnect.generate_text(
-            oa,
-            aiconnect.GenerateRequest.prompt("hi").with_model_override("o3-mini").with_max_tokens(256),
-        )?
-        let sent = http.ClientStubCtrl.requests()
-        let body = req_body_text(sent[0])
-        assert body.contains("\"max_completion_tokens\":256")
-        assert !body.contains("\"max_tokens\":")
-    }
-}
-
-test "gap fixes: stream ContextOverflow, fallback flag, SSE EOF flush, and Ollama merged ToolResult" {
-    let primary = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-p").build()?
-    let backup = aiconnect.Model.new(.Google, "gemini-2.5-flash").with_api_key("gk-b").build()?
-
-    provide {
-        http.Client.Stub(.empty()),
-        std.sys.Clock.Fixed,
-        aiconnect.Ai.Live,
-    } {
-        // Inline ContextOverflow in SSE stream must classify as AiError.ContextOverflow.
-        let overflow_sse = "data: {\"error\":{\"message\":\"maximum context length exceeded\"}}\n\n"
-        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, overflow_sse)
-        let ov_res = try aiconnect.stream_text(primary, aiconnect.GenerateRequest.prompt("big"), |_| true)
-        assert ov_res is .Err(.ContextOverflow { .. })
-        assert http.ClientStubCtrl.open_body_count() == 0
-    }
-
-    provide {
-        http.Client.Stub(.empty()),
-        std.sys.Clock.Fixed,
-        aiconnect.Ai.Live,
-    } {
-        // SSE event without trailing blank line still flushes cleanly at EOF.
-        let no_tail_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"stop\"}]}"
-        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, no_tail_sse)
-        let resp = aiconnect.stream_text(primary, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
-        assert resp.text == "tail"
-        assert resp.finish_reason == .Stop
-        assert http.ClientStubCtrl.open_body_count() == 0
-    }
-
-    provide {
-        aiconnect.Ai.Stub([
-            .Err(.Http { status: 503, provider: "openai", message: "down", retryable: true, retry_after_ms: .None }),
-            .Text("fallback stream"),
-        ]),
-        aiconnect.Ai.Fallback(backup),
-    } {
-        let resp = aiconnect.stream_text(primary, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
-        assert resp.text == "fallback stream"
-        assert resp.used_fallback
-    }
-
-    // Ollama encoder must emit embedded ToolResult after normalize_tool_messages merges [Tool, User].
-    let merged_req = aiconnect.GenerateRequest.from_messages([
-        aiconnect.Message.user("search"),
-        aiconnect.Message.assistant_parts([
-            .ToolCall(aiconnect.ToolCall { id: "c1", name: "lookup", arguments_json: "{\"query\":\"x\"}" }),
-        ]),
-        aiconnect.Message.tool("c1", "lookup", "result-value"),
-        aiconnect.Message.user("summarize"),
-    ])
-    let ollama_body = aiconnect.ollama.encode_request("qwen3:8b", merged_req, false)
-    assert ollama_body.contains("\"role\":\"tool\"")
-    assert ollama_body.contains("\"tool_name\":\"lookup\"")
-    assert ollama_body.contains("\"content\":\"result-value\"")
-    assert ollama_body.contains("\"content\":\"summarize\"")
-}
-
-test "decide covers OpenAIDecisions and SimpleJev protocols" {
-    let qs: Vec<aiconnect.DecisionQuestion> = [
+    // OpenAIDecisions, SimpleJev, and InvalidResponse when no question keys match.
+    let single_q: Vec<aiconnect.DecisionQuestion> = [
         aiconnect.DecisionQuestion { key: "urgent", text: "Is this urgent?" },
     ]
     provide {
@@ -955,7 +1498,7 @@ test "decide covers OpenAIDecisions and SimpleJev protocols" {
             aiconnect.DecisionConfig { protocol: .OpenAIDecisions, base_url: "https://oa.local" },
             .None,
             "{\"msg\":\"help\"}",
-            qs,
+            single_q,
         )?
         assert oad.prob("urgent") == 0.82
         assert oad.protocol == "openai-decisions"
@@ -964,10 +1507,27 @@ test "decide covers OpenAIDecisions and SimpleJev protocols" {
             aiconnect.DecisionConfig { protocol: .SimpleJev, base_url: "https://jev.local" },
             .None,
             "{\"msg\":\"note\"}",
-            qs,
+            single_q,
         )?
         assert jev.prob("urgent") == 0.15
         assert jev.protocol == "simple-jev"
     }
-}
 
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Fixed,
+    } {
+        http.ClientStubCtrl.on_post(
+            "/v1/decisions",
+            200,
+            r#"{"model":"gpt-6-luna","answers":{"other_key":0.5}}"#,
+        )
+        let unmatched = try aiconnect.decide(
+            aiconnect.DecisionConfig { protocol: .OpenAIDecisions, base_url: "https://oa.local" },
+            .None,
+            "{}",
+            single_q,
+        )
+        assert unmatched is .Err(.InvalidResponse { .. })
+    }
+}
