@@ -28,6 +28,7 @@
 - [Offline Testing](#offline-testing)
 - [Migrating from v0.1 to v0.2](#migrating-from-v01-to-v02)
 - [Development & Verification](#development--verification)
+- [Inspiration](#inspiration)
 
 ---
 
@@ -328,6 +329,10 @@ blood test
 bandage --fail-on warn
 BLOOD_NO_VERDICT_CACHE=1 blood test
 ```
+
+## Inspiration
+
+`aiconnect.blood` takes ergonomic and architectural inspiration from [`zendev-sh/goai`](https://github.com/zendev-sh/goai) (compact multi-provider codecs, structured error taxonomy, and real streaming) and [`genkit-ai/genkit`](https://github.com/genkit-ai/genkit) (schema-driven structured output and tool-loop interrupts), adapted natively to Blood's `service`/`layer` and linear-type model.
 
 ## License
 
