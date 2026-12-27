@@ -4,7 +4,7 @@ namespace aiconnect.json
 pub fn extract_json_payload(raw: str) -> str {
     let s = raw.trim()
     if s.starts_with("```") {
-        let after_nl = try { s.find("\n")? + 1 } catch { _ => 3 }
+        let after_nl = try { s.find("\n")? + 1 } catch { std.NotFound { .. } => 3 }
         let rest = if after_nl < s.len() { s[after_nl..s.len()].clone() } else { "" }
         let trimmed = rest.trim()
         s = if trimmed.ends_with("```") {
@@ -244,7 +244,7 @@ pub fn write_raw_or_empty_obj(mut w: std.json.Writer, key: str, raw_json: str) {
     try {
         w.field_raw(key, payload)?
     } catch {
-        _ => {
+        std.json.Bad { .. } => {
             w.key(key)
             w.begin_object()
             w.end_object()

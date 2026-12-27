@@ -19,7 +19,7 @@ pub fn lower_ascii(s: str) -> str {
         let b = raw[i]
         out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
     }
-    try { out.to_str()? } catch { _ => s.clone() }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
 }
 
 /// Parse a provider identifier strictly, failing fast on unknown values.
