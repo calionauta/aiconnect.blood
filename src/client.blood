@@ -305,6 +305,12 @@ pub fn decide(
     }
 }
 
+priv fn is_google_api_host(base_url: str) -> bool {
+    let lower = lower_ascii(base_url.trim())
+    lower.contains("generativelanguage.googleapis.com")
+        || lower.contains("aiplatform.googleapis.com")
+}
+
 priv fn call_decision_once(
     cfg: DecisionConfig,
     state_json: str,
@@ -319,7 +325,7 @@ priv fn call_decision_once(
     let url = aiconnect.decision.endpoint_for(cfg.base_url, cfg.protocol)
     let body = aiconnect.decision.encode_request(cfg, state_json, questions)
     let provider_hint = match cfg.protocol {
-        .GeminiDecisions => if cfg.base_url.starts_with("http") { ProviderKind.Google } else { ProviderKind.Compat }
+        .GeminiDecisions => if is_google_api_host(cfg.base_url) { ProviderKind.Google } else { ProviderKind.Compat }
         _ => ProviderKind.OpenAI
     }
     let (raw_body, attempts) = aiconnect.transport.post_json_with_retry(

@@ -1531,3 +1531,44 @@ test "decide covers all 5 protocols end-to-end, OpenAIJson overrides, probabilit
         assert unmatched is .Err(.InvalidResponse { .. })
     }
 }
+
+test "gemini-decisions uses bearer auth for non-google gateways and x-goog-api-key for google hosts" {
+    let qs: Vec<aiconnect.DecisionQuestion> = [
+        aiconnect.DecisionQuestion { key: "direct_risk", text: "Direct risk?" },
+    ]
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Fixed,
+    } {
+        http.ClientStubCtrl.on_post(
+            "/v1beta/decisions",
+            200,
+            r#"{"model":"gemini-decision-2","answers":{"direct_risk":{"noul":0.2}}}"#,
+        )
+        let gw_cfg = aiconnect.DecisionConfig {
+            protocol: .GeminiDecisions,
+            base_url: "https://new-api.example/v1beta",
+            api_key: "sk-gw-123",
+            model: "gemini-decision-2",
+        }
+        let gw_res = aiconnect.decide(gw_cfg, .None, "{\"speech\":\"test\"}", qs)?
+        assert gw_res.prob("direct_risk") == 0.2
+
+        let google_cfg = aiconnect.DecisionConfig {
+            protocol: .GeminiDecisions,
+            base_url: "https://generativelanguage.googleapis.com",
+            api_key: "AIza-test",
+            model: "gemini-decision-2",
+        }
+        let google_res = aiconnect.decide(google_cfg, .None, "{\"speech\":\"test\"}", qs)?
+        assert google_res.prob("direct_risk") == 0.2
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[0].headers.get("authorization") == .Some("Bearer sk-gw-123")
+        assert reqs[0].headers.get("x-goog-api-key") == .None
+        assert reqs[1].headers.get("x-goog-api-key") == .Some("AIza-test")
+        assert reqs[1].headers.get("authorization") == .None
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
