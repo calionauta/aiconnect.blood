@@ -5,7 +5,7 @@ This is a Blood package (`package.blood` + `.blood` files) implementing a multi-
 ## Workflow & Checks
 
 - Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-- Run `blood check` and `blood test` after edits (both auto-sync disk).
+- Run `blood check`, `blood test`, and `bandage --fail-on warn` after edits (both `blood` commands auto-sync disk; do not add `bandage-ignore-next-line` without a concrete reason).
 - Keep tests offline using `http.Client.Stub` so no test requires network access.
 
 ## Language Convention

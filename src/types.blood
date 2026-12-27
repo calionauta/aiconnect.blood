@@ -421,6 +421,18 @@ pub fn ToolDef.of<T: std.JsonSchema>(name: str, description: str) -> ToolDef {
     }
 }
 
+/// Write an OpenAI/Ollama-style `"tools"` array field when `tools` is non-empty.
+pub fn write_function_tools_field(mut w: std.json.Writer, tools: Vec<ToolDef>) {
+    if tools.is_empty() { return }
+    w.key("tools")
+    w.begin_array()
+    for i in 0..tools.len() {
+        let td = tools[i]
+        aiconnect.json.write_function_tool(mut w, td.name, td.description, td.parameters_json)
+    }
+    w.end_array()
+}
+
 /// How the model should choose among provided tools.
 @derive(Eq, Show)
 pub enum ToolChoice {

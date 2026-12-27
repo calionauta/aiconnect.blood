@@ -185,30 +185,37 @@ pub fn post_json_with_retry(
                     resp.header("retry-after"),
                     max_retry_ms,
                 )
-                if aiconnect.AiError.is_retryable(err) && attempt < max_retries {
-                    let ra: Option<u64> = match err {
-                        .Http { retry_after_ms, .. } => retry_after_ms
-                        _ => .None
-                    }
-                    let delay = aiconnect.retry.backoff_ms(attempt, retry_base_ms, max_retry_ms, ra)
-                    aiconnect.retry.sleep_backoff(delay)
-                    attempt += 1
-                    continue
-                }
-                fail err
+                wait_or_fail_http_retry(move err, attempt, max_retries, retry_base_ms, max_retry_ms)?
+                attempt += 1
+                continue
             }
             .Err(ce) => {
                 let err = classify_client_error(ce)
-                if aiconnect.AiError.is_retryable(err) && attempt < max_retries {
-                    let delay = aiconnect.retry.backoff_ms(attempt, retry_base_ms, max_retry_ms, .None)
-                    aiconnect.retry.sleep_backoff(delay)
-                    attempt += 1
-                    continue
-                }
-                fail err
+                wait_or_fail_http_retry(move err, attempt, max_retries, retry_base_ms, max_retry_ms)?
+                attempt += 1
+                continue
             }
         }
     }
+}
+
+priv fn wait_or_fail_http_retry(
+    move err: aiconnect.AiError,
+    attempt: u64,
+    max_retries: u64,
+    retry_base_ms: u64,
+    max_retry_ms: u64,
+) -> () needs { std.sys.Clock } fails { aiconnect.AiError } {
+    if aiconnect.AiError.is_retryable(err) && attempt < max_retries {
+        let ra: Option<u64> = match err {
+            .Http { retry_after_ms, .. } => retry_after_ms
+            _ => .None
+        }
+        let delay = aiconnect.retry.backoff_ms(attempt, retry_base_ms, max_retry_ms, ra)
+        aiconnect.retry.sleep_backoff(delay)
+        return ()
+    }
+    fail err
 }
 
 /// Open a streaming POST response via `http.Client.open` without buffering 2xx bodies.
@@ -243,27 +250,15 @@ pub fn open_stream_with_retry(
                     headers.get("retry-after"),
                     max_retry_ms,
                 )
-                if aiconnect.AiError.is_retryable(err) && attempt < max_retries {
-                    let ra: Option<u64> = match err {
-                        .Http { retry_after_ms, .. } => retry_after_ms
-                        _ => .None
-                    }
-                    let delay = aiconnect.retry.backoff_ms(attempt, retry_base_ms, max_retry_ms, ra)
-                    aiconnect.retry.sleep_backoff(delay)
-                    attempt += 1
-                    continue
-                }
-                fail err
+                wait_or_fail_http_retry(move err, attempt, max_retries, retry_base_ms, max_retry_ms)?
+                attempt += 1
+                continue
             }
             .Err(ce) => {
                 let err = classify_client_error(ce)
-                if aiconnect.AiError.is_retryable(err) && attempt < max_retries {
-                    let delay = aiconnect.retry.backoff_ms(attempt, retry_base_ms, max_retry_ms, .None)
-                    aiconnect.retry.sleep_backoff(delay)
-                    attempt += 1
-                    continue
-                }
-                fail err
+                wait_or_fail_http_retry(move err, attempt, max_retries, retry_base_ms, max_retry_ms)?
+                attempt += 1
+                continue
             }
         }
     }

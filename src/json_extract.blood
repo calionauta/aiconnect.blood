@@ -251,3 +251,43 @@ pub fn write_raw_or_empty_obj(mut w: std.json.Writer, key: str, raw_json: str) {
         }
     }
 }
+
+/// Write a `{"role":"system","content":...}` message object when `system` is non-blank.
+pub fn write_system_message(mut w: std.json.Writer, system: str) {
+    if system.trim().is_empty() { return }
+    w.begin_object()
+    w.field_str("role", "system")
+    w.field_str("content", system)
+    w.end_object()
+}
+
+/// Start a `"messages"` JSON array and emit an optional leading system message.
+pub fn begin_messages_array(mut w: std.json.Writer, system: str) {
+    w.key("messages")
+    w.begin_array()
+    write_system_message(mut w, system)
+}
+
+/// Write an OpenAI/Ollama-style function tool object using `parameters_json` (falling back to `{}`).
+pub fn write_function_tool(mut w: std.json.Writer, name: str, description: str, parameters_json: str) {
+    w.begin_object()
+    w.field_str("type", "function")
+    w.key("function")
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("description", description)
+    write_raw_or_empty_obj(mut w, "parameters", parameters_json)
+    w.end_object()
+    w.end_object()
+}
+
+/// Write a JSON string array field when `items` is non-empty.
+pub fn write_str_array_field(mut w: std.json.Writer, key: str, items: Vec<str>) {
+    if items.is_empty() { return }
+    w.key(key)
+    w.begin_array()
+    for i in 0..items.len() {
+        w.str(items[i])
+    }
+    w.end_array()
+}
