@@ -284,5 +284,5 @@ priv fn read_bounded_text(move handle: http.BodyHandle) -> str needs { http.Clie
             .Err(_) => break
         }
     }
-    try { out.to_str()? } catch { _ => "" }
+    std.bytes.Bytes.into_str_lossy(move out)
 }
