@@ -1,6 +1,6 @@
 # aiconnect.blood
 
-A GoAI-inspired multi-provider AI SDK written in **Blood** (`anomalyco/blood` v0.0.22), built over Blood's first-party `pkg/http` and `std.json`.
+A GoAI-inspired multi-provider AI SDK written in **Blood** (`anomalyco/blood` v0.0.24), built over Blood's first-party `pkg/http` and `std.json`.
 
 ## Providers
 
