@@ -1,0 +1,267 @@
+namespace aiconnect
+
+/// Validate a `Model` configuration eagerly before making any network call.
+pub fn validate_model(m: Model) -> () fails { AiError } {
+    if m.model.trim().is_empty() {
+        fail AiError.MissingConfig { message: "model is required" }
+    }
+    if m.provider == .Compat && m.base_url.trim().is_empty() {
+        fail AiError.MissingConfig { message: "base_url is required for compat provider" }
+    }
+    if ProviderKind.requires_api_key(m.provider) && m.api_key.trim().is_empty() {
+        let pname = ProviderKind.as_str(m.provider)
+        fail AiError.MissingConfig { message: "api_key is required for provider '$pname'" }
+    }
+    if m.timeout_ms == 0 {
+        fail AiError.InvalidRequest { message: "timeout_ms must be greater than 0" }
+    }
+}
+
+/// Resolve effective model capabilities, recomputing when `model_override` is set.
+pub fn effective_capabilities(m: Model, req: GenerateRequest) -> ModelCapabilities {
+    let override_id = req.model_override.trim()
+    if !override_id.is_empty() {
+        ModelCapabilities.for_model(m.provider, override_id)
+    } else {
+        m.capabilities
+    }
+}
+
+/// Validate a `GenerateRequest` against `Model` and its effective capabilities before calling HTTP.
+pub fn validate_request(m: Model, req: GenerateRequest, streaming: bool) -> () fails { AiError } {
+    validate_model(m)?
+    let pname = ProviderKind.as_str(m.provider)
+    let model_id = if !req.model_override.trim().is_empty() {
+        req.model_override.trim().clone()
+    } else {
+        m.model.trim().clone()
+    }
+    let caps = effective_capabilities(m, req)
+    if req.messages.is_empty() {
+        fail AiError.InvalidRequest { message: "at least one message is required" }
+    }
+    if req.temperature is .Some(t) {
+        if t < 0.0 || t > 2.0 {
+            fail AiError.InvalidRequest { message: "temperature must be between 0.0 and 2.0" }
+        }
+        if !caps.temperature {
+            fail AiError.Unsupported { provider: pname, model: model_id, capability: "temperature" }
+        }
+        if m.provider == .Anthropic && !req.reasoning_effort.is_empty() && caps.reasoning {
+            fail AiError.InvalidRequest {
+                message: "anthropic does not allow temperature when reasoning_effort is enabled",
+            }
+        }
+    }
+    if req.max_tokens is .Some(mt) {
+        if mt == 0 {
+            fail AiError.InvalidRequest { message: "max_tokens must be greater than 0" }
+        }
+    }
+    if !req.tools.is_empty() {
+        if !caps.tools {
+            fail AiError.Unsupported { provider: pname, model: model_id, capability: "tools" }
+        }
+        for i in 0..req.tools.len() {
+            let td = req.tools[i]
+            if td.name.trim().is_empty() {
+                fail AiError.InvalidRequest { message: "tool name must not be empty" }
+            }
+            let params = td.parameters_json.trim()
+            if !params.is_empty() {
+                let _ = try {
+                    std.json.Value.parse(params)?
+                } catch {
+                    std.json.Bad { .. } => fail AiError.InvalidRequest {
+                        message: "tool '${td.name}' has invalid parameters_json",
+                    }
+                }
+            }
+        }
+    }
+    if req.tool_choice is .Some(tc) {
+        if req.tools.is_empty() {
+            fail AiError.InvalidRequest { message: "tool_choice requires at least one tool" }
+        }
+        if tc is .Named(target) {
+            let target_trimmed = target.trim()
+            if target_trimmed.is_empty() {
+                fail AiError.InvalidRequest { message: "tool_choice named tool must not be empty" }
+            }
+            let found = false
+            for i in 0..req.tools.len() {
+                if req.tools[i].name == target_trimmed {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                fail AiError.InvalidRequest { message: "tool_choice references unknown tool '$target_trimmed'" }
+            }
+        }
+    }
+    if req.response_schema is .Some(rs) {
+        if !caps.structured_output {
+            fail AiError.Unsupported { provider: pname, model: model_id, capability: "structured_output" }
+        }
+        let s = rs.schema_json.trim()
+        if s.is_empty() {
+            fail AiError.InvalidRequest { message: "response_schema schema_json must not be empty" }
+        }
+        let _ = try {
+            std.json.Value.parse(s)?
+        } catch {
+            std.json.Bad { .. } => fail AiError.InvalidRequest {
+                message: "response_schema '${rs.name}' has invalid JSON",
+            }
+        }
+    }
+    for i in 0..req.messages.len() {
+        let msg = req.messages[i]
+        if Message.has_media(msg) && !caps.vision {
+            fail AiError.Unsupported { provider: pname, model: model_id, capability: "vision" }
+        }
+        if m.provider == .Google || m.provider == .Ollama {
+            for j in 0..msg.parts.len() {
+                if msg.parts[j] is .ImageUrl { .. } {
+                    fail AiError.Unsupported { provider: pname, model: model_id, capability: "image_url" }
+                }
+            }
+        }
+    }
+    if streaming && !caps.streaming {
+        fail AiError.Unsupported { provider: pname, model: model_id, capability: "streaming" }
+    }
+    if req.prompt_caching && !caps.prompt_caching {
+        fail AiError.Unsupported { provider: pname, model: model_id, capability: "prompt_caching" }
+    }
+}
+
+/// Normalize conversation messages for provider wire compatibility:
+/// 1. Every assistant `ToolCall` receives a matching `ToolResult` in following tool/user messages
+///    (injecting synthetic aborted results for orphaned calls).
+/// 2. Consecutive messages sharing the same effective role (`Tool` merges with `User`) are merged,
+///    placing `ToolResult` parts ahead of other parts.
+pub fn normalize_tool_messages(msgs: Vec<Message>) -> Vec<Message> {
+    let paired = ensure_tool_result_pairing(msgs)
+    merge_consecutive_roles(paired)
+}
+
+priv fn ensure_tool_result_pairing(msgs: Vec<Message>) -> Vec<Message> {
+    let out: Vec<Message> = []
+    for i in 0..msgs.len() {
+        out.push(msgs[i].clone())
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i].role != .Assistant {
+            i += 1
+            continue
+        }
+        let calls = Message.tool_calls(out[i])
+        if calls.is_empty() {
+            i += 1
+            continue
+        }
+        let seen_ids: Vec<str> = []
+        let j = i + 1
+        while j < out.len() {
+            let r = out[j].role
+            if r != .Tool && r != .User { break }
+            for k in 0..out[j].parts.len() {
+                match out[j].parts[k] {
+                    .ToolResult { tool_call_id, .. } => {
+                        if !tool_call_id.is_empty() {
+                            seen_ids.push(tool_call_id.clone())
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            j += 1
+        }
+        let orphans: Vec<ContentPart> = []
+        for c in 0..calls.len() {
+            let tc = calls[c]
+            if tc.id.is_empty() { continue }
+            let matched = false
+            for s in 0..seen_ids.len() {
+                if seen_ids[s] == tc.id {
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                orphans.push(.ToolResult {
+                    tool_call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    content: "Tool execution aborted",
+                    is_error: true,
+                })
+            }
+        }
+        if !orphans.is_empty() {
+            if i + 1 < out.len() && (out[i + 1].role == .Tool || out[i + 1].role == .User) {
+                for o in 0..orphans.len() {
+                    out[i + 1].parts.push(orphans[o].clone())
+                }
+            } else {
+                let inserted = Message { role: .Tool, parts: move orphans }
+                let rebuilt: Vec<Message> = []
+                for idx in 0..out.len() {
+                    rebuilt.push(out[idx].clone())
+                    if idx == i {
+                        rebuilt.push(inserted.clone())
+                    }
+                }
+                out = move rebuilt
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn effective_role(r: Role) -> Role {
+    match r {
+        .Tool => .User
+        other => other
+    }
+}
+
+priv fn merge_consecutive_roles(msgs: Vec<Message>) -> Vec<Message> {
+    let result: Vec<Message> = []
+    for i in 0..msgs.len() {
+        let msg = msgs[i]
+        let eff = effective_role(msg.role)
+        if !result.is_empty() && effective_role(result[result.len() - 1].role) == eff {
+            let last_idx = result.len() - 1
+            let tool_results: Vec<ContentPart> = []
+            let others: Vec<ContentPart> = []
+            for p in 0..result[last_idx].parts.len() {
+                match result[last_idx].parts[p] {
+                    .ToolResult { .. } => tool_results.push(result[last_idx].parts[p].clone())
+                    _ => others.push(result[last_idx].parts[p].clone())
+                }
+            }
+            for p in 0..msg.parts.len() {
+                match msg.parts[p] {
+                    .ToolResult { .. } => tool_results.push(msg.parts[p].clone())
+                    _ => others.push(msg.parts[p].clone())
+                }
+            }
+            let merged_parts: Vec<ContentPart> = []
+            for p in 0..tool_results.len() { merged_parts.push(tool_results[p].clone()) }
+            for p in 0..others.len() { merged_parts.push(others[p].clone()) }
+            result[last_idx].parts = move merged_parts
+            if eff == .User && !tool_results.is_empty() && others.is_empty() {
+                result[last_idx].role = .Tool
+            } else if eff == .User {
+                result[last_idx].role = .User
+            }
+        } else {
+            result.push(msg.clone())
+        }
+    }
+    result
+}

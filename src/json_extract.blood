@@ -1,0 +1,253 @@
+namespace aiconnect.json
+
+/// Strip markdown code fences (` ```json ... ``` `) and extract the outermost JSON object or array.
+pub fn extract_json_payload(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("```") {
+        let after_nl = try { s.find("\n")? + 1 } catch { _ => 3 }
+        let rest = if after_nl < s.len() { s[after_nl..s.len()].clone() } else { "" }
+        let trimmed = rest.trim()
+        s = if trimmed.ends_with("```") {
+            trimmed[0..trimmed.len() - 3].trim()
+        } else {
+            trimmed
+        }
+    }
+    let first_obj: Option<u64> = try s.find("{")
+    let first_arr: Option<u64> = try s.find("[")
+    let start_opt: Option<(u64, u8)> = match (first_obj, first_arr) {
+        (.Some(o), .Some(a)) => if o < a { .Some((o, '}')) } else { .Some((a, ']')) }
+        (.Some(o), .None) => .Some((o, '}'))
+        (.None, .Some(a)) => .Some((a, ']'))
+        (.None, .None) => .None
+    }
+    let .Some((start, close_ch)) = start_opt else { return s }
+    let bytes = std.bytes.of_str(s)
+    let open_ch: u8 = if close_ch == '}' { '{' } else { '[' }
+    let depth: i64 = 0
+    let in_str = false
+    let esc = false
+    let i = start
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else {
+            if b == '"' {
+                in_str = true
+            } else if b == open_ch {
+                depth += 1
+            } else if b == close_ch {
+                depth -= 1
+                if depth == 0 {
+                    return s[start..i + 1].clone()
+                }
+            }
+        }
+        i += 1
+    }
+    s[start..s.len()].clone()
+}
+
+/// Borrow a string member from a `std.json.Value` object.
+pub fn get_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(child) => child.as_str()
+        .None => .None
+    }
+}
+
+/// Read a `u64` member from a `std.json.Value` object.
+pub fn get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(child) => child.as_u64()
+        .None => .None
+    }
+}
+
+/// Read a finite `f64` member from a `std.json.Value` object.
+pub fn get_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(child) => child.as_f64()
+        .None => .None
+    }
+}
+
+/// Read a `bool` member from a `std.json.Value` object.
+pub fn get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(child) => child.as_bool()
+        .None => .None
+    }
+}
+
+/// Inspect a JSON Schema for OpenAI strict mode compliance and return `(schema, is_strict)`.
+/// Strict mode is enabled only when every object schema forbids `additionalProperties` (or sets
+/// it to `false`) and lists every declared property inside `required`, recursively.
+pub fn normalize_schema_openai(schema: std.json.Value) -> (std.json.Value, bool) {
+    let strict = is_openai_strict_schema(schema)
+    (schema.clone(), strict)
+}
+
+priv fn is_openai_strict_schema(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let has_props = false
+            let add_props_false = false
+            let has_add_props = false
+            let prop_names: Vec<str> = []
+            let req_names: Vec<str> = []
+            let is_obj_type = false
+
+            for i in 0..n {
+                let k = keys.get(i)
+                let val = values.get(i)
+                if k == "type" {
+                    if val.as_str_view() is .Some(tv) {
+                        if tv == "object" { is_obj_type = true }
+                    }
+                } else if k == "properties" {
+                    match val {
+                        .Object { keys: pkeys, values: pvals } => {
+                            has_props = true
+                            let pn = std.num.min<u64>(pkeys.len(), pvals.len())
+                            for j in 0..pn {
+                                prop_names.push(pkeys.get(j).clone())
+                                if !is_openai_strict_schema(pvals.get(j)) {
+                                    return false
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                } else if k == "required" {
+                    match val {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                if items.get(j).as_str() is .Some(rn) {
+                                    req_names.push(rn)
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                } else if k == "additionalProperties" {
+                    has_add_props = true
+                    if val.as_bool() is .Some(b) {
+                        add_props_false = !b
+                    } else {
+                        add_props_false = false
+                    }
+                } else if k == "items" {
+                    if !is_openai_strict_schema(val) { return false }
+                } else if k == "anyOf" || k == "oneOf" || k == "allOf" {
+                    match val {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                if !is_openai_strict_schema(items.get(j)) {
+                                    return false
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                } else if k == "$$defs" || k == "definitions" {
+                    match val {
+                        .Object { values: dvals, .. } => {
+                            for j in 0..dvals.len() {
+                                if !is_openai_strict_schema(dvals.get(j)) {
+                                    return false
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+
+            if is_obj_type || has_props {
+                if !has_add_props || !add_props_false {
+                    return false
+                }
+                for i in 0..prop_names.len() {
+                    let pname = prop_names[i]
+                    let found = false
+                    for j in 0..req_names.len() {
+                        if req_names[j] == pname {
+                            found = true
+                            break
+                        }
+                    }
+                    if !found { return false }
+                }
+            }
+            true
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if !is_openai_strict_schema(items.get(i)) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+/// Remove JSON Schema keywords rejected by Gemini `responseSchema` recursively.
+pub fn normalize_schema_google(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let out_keys = std.buf.new<str>()
+            let out_vals = std.buf.new<std.json.Value>()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k = keys.get(i)
+                if k == "additionalProperties"
+                    || k == "$$schema"
+                    || k == "default"
+                    || k == "title"
+                    || k == "$$defs"
+                    || k == "definitions"
+                {
+                    continue
+                }
+                out_keys.push(k.clone())
+                out_vals.push(normalize_schema_google(values.get(i)))
+            }
+            .Object { keys: out_keys, values: out_vals }
+        }
+        .List { items } => {
+            let out_items = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                out_items.push(normalize_schema_google(items.get(i)))
+            }
+            .List { items: out_items }
+        }
+        other => other.clone()
+    }
+}
+
+/// Write a validated JSON string as a raw field on `std.json.Writer`, falling back to `{}` only
+/// if the pre-validated payload is empty.
+pub fn write_raw_or_empty_obj(mut w: std.json.Writer, key: str, raw_json: str) {
+    let trimmed = raw_json.trim()
+    let payload = if trimmed.is_empty() { "{}" } else { trimmed }
+    try {
+        w.field_raw(key, payload)?
+    } catch {
+        _ => {
+            w.key(key)
+            w.begin_object()
+            w.end_object()
+        }
+    }
+}

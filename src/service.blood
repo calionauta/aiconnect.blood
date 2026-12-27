@@ -1,0 +1,823 @@
+namespace aiconnect
+
+priv const STREAM_READ_CHUNK_BYTES: u64 = 16_384u64
+
+/// Must-consume handle for an active streaming generation call.
+/// Keeps `Ai.Stub` independent of `http.Client` while `Ai.Live` manages open `http.BodyHandle`s.
+pub linear struct StreamHandle {
+    priv is_stub: bool,
+    priv issuer: u64,
+    priv slot: u64,
+    priv gen: u64,
+    priv used_fallback: bool = false,
+}
+
+/// True when `Ai.Fallback` routed this stream to the configured backup model.
+pub fn StreamHandle.used_fallback(h: StreamHandle) -> bool {
+    h.used_fallback
+}
+
+/// Composable, pull-based AI generation service.
+/// Stack middleware layers with `provide { http.Client.Live, aiconnect.Ai.Live, ... }`.
+pub shareable service Ai {
+    fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError };
+    fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError };
+    fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError };
+    fn close_stream(move handle: StreamHandle);
+}
+
+/// Scripted reply returned by `Ai.Stub` during offline tests.
+@derive(Eq, Show)
+pub enum StubReply {
+    Text(str),
+    Response(GenerateResponse),
+    Stream(Vec<StreamEvent>),
+    Err(AiError),
+}
+
+/// Control handle exposed alongside `Ai.Stub` for scripting replies and inspecting calls.
+pub shareable service AiStubCtrl {
+    fn push(reply: StubReply);
+    fn clear();
+    fn calls() -> Vec<(Model, GenerateRequest)>;
+    fn call_count() -> u64;
+}
+
+priv linear struct LiveSlot {
+    live: bool,
+    gen: u64,
+    in_use: bool,
+    body: Option<http.BodyHandle>,
+    provider: ProviderKind,
+    sse: http.SseParser,
+    framer: std.json.Framer,
+    chunk_buf: Vec<u8>,
+    chunk_pos: u64,
+    pending: Vec<StreamEvent>,
+    pending_pos: u64,
+    eof: bool,
+    done: bool,
+}
+
+priv fn empty_live_slot(gen: u64) -> LiveSlot {
+    LiveSlot {
+        live: false,
+        gen,
+        in_use: false,
+        body: .None,
+        provider: .OpenAI,
+        sse: http.SseParser.new(),
+        framer: std.json.Framer.new(),
+        chunk_buf: [],
+        chunk_pos: 0u64,
+        pending: [],
+        pending_pos: 0u64,
+        eof: true,
+        done: true,
+    }
+}
+
+priv fn new_live_slot(gen: u64, provider: ProviderKind, move body: http.BodyHandle) -> LiveSlot {
+    LiveSlot {
+        live: true,
+        gen,
+        in_use: false,
+        body: .Some(move body),
+        provider,
+        sse: http.SseParser.new(),
+        framer: std.json.Framer.new(),
+        chunk_buf: [],
+        chunk_pos: 0u64,
+        pending: [],
+        pending_pos: 0u64,
+        eof: false,
+        done: false,
+    }
+}
+
+priv fn close_live_slot(move slot: LiveSlot) needs { http.Client } {
+    let LiveSlot { body, .. } = move slot
+    match move body {
+        .Some(bh) => http.Client.close_body_quiet(move bh)
+        .None => ()
+    }
+}
+
+priv linear struct LiveState {
+    issuer: u64,
+    next_gen: u64,
+    slots: Vec<LiveSlot>,
+}
+
+priv fn next_issuer_id() -> u64 {
+    let raw = std.sync.next_unique_id()
+    if raw == 0u64 { std.sync.next_unique_id() } else { raw }
+}
+
+priv fn live_state_new() -> std.sync.Shared<std.sync.Mutex<LiveState>> {
+    std.sync.Shared.new_mutex<LiveState>(LiveState {
+        issuer: next_issuer_id(),
+        next_gen: 1u64,
+        slots: Vec.new_linear<LiveSlot>(),
+    })
+}
+
+priv fn live_state_shutdown(move store: std.sync.Shared<std.sync.Mutex<LiveState>>) needs { http.Client } {
+    std.sync.Shared.release_mutex_with<LiveState>(move store, |move st: LiveState| {
+        let LiveState { slots, .. } = move st
+        Vec.drain_with<LiveSlot>(move slots, |move slot: LiveSlot| {
+            close_live_slot(move slot)
+        })
+    })
+}
+
+priv fn live_insert_slot(
+    store: view std.sync.Shared<std.sync.Mutex<LiveState>>,
+    provider: ProviderKind,
+    move body: http.BodyHandle,
+) -> StreamHandle needs { http.Client } {
+    let (issuer, idx, gen, leftover) = std.sync.Shared.with_mutex<LiveState, (u64, u64, u64, Option<LiveSlot>)>(
+        store,
+        |mut st: LiveState| -> (u64, u64, u64, Option<LiveSlot>) {
+            let gen = st.next_gen
+            st.next_gen += 1u64
+            let slot = new_live_slot(gen, provider, move body)
+            for i in 0..st.slots.len() {
+                if !st.slots[i].live && !st.slots[i].in_use {
+                    let prev = std.mem.replace(mut st.slots[i], move slot)
+                    return (st.issuer, i, gen, .Some(move prev))
+                }
+            }
+            let idx = st.slots.len()
+            Vec.push_linear<LiveSlot>(mut st.slots, move slot)
+            (st.issuer, idx, gen, .None)
+        },
+    )
+    match move leftover {
+        .Some(old) => close_live_slot(move old)
+        .None => ()
+    }
+    StreamHandle { is_stub: false, issuer, slot: idx, gen }
+}
+
+priv fn live_checkout_slot(
+    store: view std.sync.Shared<std.sync.Mutex<LiveState>>,
+    idx: u64,
+    gen: u64,
+    issuer: u64,
+) -> Option<LiveSlot> {
+    std.sync.Shared.with_mutex<LiveState, Option<LiveSlot>>(
+        store,
+        |mut st: LiveState| -> Option<LiveSlot> {
+            if issuer != st.issuer || idx >= st.slots.len() {
+                return .None
+            }
+            if !st.slots[idx].live || st.slots[idx].gen != gen || st.slots[idx].in_use {
+                return .None
+            }
+            let taken = std.mem.replace(mut st.slots[idx], LiveSlot {
+                live: true,
+                gen,
+                in_use: true,
+                body: .None,
+                provider: .OpenAI,
+                sse: http.SseParser.new(),
+                framer: std.json.Framer.new(),
+                chunk_buf: [],
+                chunk_pos: 0u64,
+                pending: [],
+                pending_pos: 0u64,
+                eof: true,
+                done: true,
+            })
+            .Some(move taken)
+        },
+    )
+}
+
+priv fn live_checkin_slot(
+    store: view std.sync.Shared<std.sync.Mutex<LiveState>>,
+    idx: u64,
+    move slot: LiveSlot,
+) needs { http.Client } {
+    let leftover = std.sync.Shared.with_mutex<LiveState, Option<LiveSlot>>(
+        store,
+        |mut st: LiveState| -> Option<LiveSlot> {
+            if idx >= st.slots.len() {
+                return .Some(move slot)
+            }
+            let prev = std.mem.replace(mut st.slots[idx], move slot)
+            .Some(move prev)
+        },
+    )
+    match move leftover {
+        .Some(old) => close_live_slot(move old)
+        .None => ()
+    }
+}
+
+priv fn live_release_slot(
+    store: view std.sync.Shared<std.sync.Mutex<LiveState>>,
+    idx: u64,
+    gen: u64,
+    issuer: u64,
+) needs { http.Client } {
+    let taken = std.sync.Shared.with_mutex<LiveState, Option<LiveSlot>>(
+        store,
+        |mut st: LiveState| -> Option<LiveSlot> {
+            if issuer != st.issuer || idx >= st.slots.len() {
+                return .None
+            }
+            if !st.slots[idx].live || st.slots[idx].gen != gen {
+                return .None
+            }
+            let prev = std.mem.replace(mut st.slots[idx], empty_live_slot(0u64))
+            .Some(move prev)
+        },
+    )
+    match move taken {
+        .Some(old) => close_live_slot(move old)
+        .None => ()
+    }
+}
+
+priv struct StubState {
+    issuer: u64,
+    replies: Vec<StubReply>,
+    reply_cursor: u64,
+    recorded: Vec<(Model, GenerateRequest)>,
+    streams: Vec<(Vec<StreamEvent>, u64)>,
+}
+
+priv fn stub_state_new(move replies: Vec<StubReply>) -> std.sync.Shared<std.sync.Mutex<StubState>> {
+    std.sync.Shared.new_mutex<StubState>(StubState {
+        issuer: next_issuer_id(),
+        replies: move replies,
+        reply_cursor: 0u64,
+        recorded: [],
+        streams: [],
+    })
+}
+
+priv fn resolve_model_id(model: Model, req: GenerateRequest) -> str {
+    if !req.model_override.trim().is_empty() {
+        req.model_override.trim().clone()
+    } else {
+        model.model.trim().clone()
+    }
+}
+
+priv fn encode_provider_request(
+    model: Model,
+    model_id: str,
+    req: GenerateRequest,
+    stream: bool,
+) -> (str, str, str) {
+    let base = Model.effective_base_url(model)
+    let caps = effective_capabilities(model, req)
+    match model.provider {
+        .OpenAI | .OpenRouter | .Compat => (
+            aiconnect.openai.chat_endpoint(base),
+            aiconnect.openai.encode_request(model_id, caps, req, stream),
+            "",
+        )
+        .Anthropic => {
+            let forced_tool = if aiconnect.anthropic.uses_schema_tool_trick(req) {
+                match req.response_schema {
+                    .Some(rs) => if rs.name.trim().is_empty() { "response" } else { rs.name.trim().clone() }
+                    .None => ""
+                }
+            } else {
+                ""
+            }
+            (
+                aiconnect.anthropic.messages_endpoint(base),
+                aiconnect.anthropic.encode_request(model_id, caps, req, stream),
+                forced_tool,
+            )
+        }
+        .Google => (
+            aiconnect.google.generate_endpoint(base, model_id, stream),
+            aiconnect.google.encode_request(req),
+            "",
+        )
+        .Ollama => (
+            aiconnect.ollama.chat_endpoint(base),
+            aiconnect.ollama.encode_request(model_id, req, stream),
+            "",
+        )
+    }
+}
+
+priv fn pop_pending(mut slot: LiveSlot) -> Option<StreamEvent> {
+    if slot.pending_pos < slot.pending.len() {
+        let ev = slot.pending[slot.pending_pos].clone()
+        slot.pending_pos += 1u64
+        if slot.pending_pos >= slot.pending.len() {
+            slot.pending.clear()
+            slot.pending_pos = 0u64
+        }
+        return .Some(ev)
+    }
+    .None
+}
+
+priv fn decode_sse_chunk(mut slot: LiveSlot, bytes: [u8]) -> () fails { AiError } {
+    let at: u64 = 0u64
+    loop {
+        let ev_opt = try {
+            slot.sse.step(bytes, mut at)?
+        } catch {
+            http.BadReply { at: err_at } => {
+                slot.done = true
+                fail AiError.StreamProtocol { message: "malformed sse stream at offset $err_at" }
+            }
+        }
+        let .Some(sse_ev) = ev_opt else { break }
+        let ended = match slot.provider {
+            .OpenAI | .OpenRouter | .Compat => aiconnect.openai.decode_sse_frame(sse_ev, mut slot.pending)
+            .Anthropic => aiconnect.anthropic.decode_sse_frame(sse_ev, mut slot.pending)
+            .Google => aiconnect.google.decode_sse_frame(sse_ev, mut slot.pending)
+            .Ollama => false
+        }
+        if ended {
+            slot.done = true
+            break
+        }
+    }
+}
+
+priv fn drain_ndjson_chunk(mut slot: LiveSlot) -> () fails { AiError } {
+    while slot.chunk_pos < slot.chunk_buf.len() {
+        let slice = slot.chunk_buf.view_of()[slot.chunk_pos..slot.chunk_buf.len()]
+        let res = slot.framer.feed(slice)
+        match res {
+            .Value { span, consumed } => {
+                let raw_bytes = slot.framer.value(slice, span)
+                slot.chunk_pos += consumed
+                let raw_str = try {
+                    std.bytes.to_str(raw_bytes)?
+                } catch {
+                    _ => {
+                        slot.done = true
+                        fail AiError.StreamProtocol { message: "invalid utf-8 in ollama ndjson stream" }
+                    }
+                }
+                let ended = aiconnect.ollama.decode_ndjson_value(raw_str, mut slot.pending)
+                if ended {
+                    slot.done = true
+                    break
+                }
+            }
+            .NeedMore => {
+                slot.chunk_buf.clear()
+                slot.chunk_pos = 0u64
+                break
+            }
+            .Invalid { at, .. } => {
+                slot.done = true
+                fail AiError.StreamProtocol { message: "malformed ndjson stream at offset $at" }
+            }
+            .Eof => {
+                slot.chunk_buf.clear()
+                slot.chunk_pos = 0u64
+                slot.done = true
+                break
+            }
+        }
+    }
+    if slot.chunk_pos >= slot.chunk_buf.len() {
+        slot.chunk_buf.clear()
+        slot.chunk_pos = 0u64
+    }
+}
+
+priv fn read_slot_body(mut slot: LiveSlot) -> Result<http.ClientBodyChunk, http.ClientError> needs { http.Client } {
+    let body_opt: Option<http.BodyHandle> = std.mem.replace(mut slot.body, .None)
+    match move body_opt {
+        .Some(bh) => {
+            let r = try http.Client.read_body(mut bh, STREAM_READ_CHUNK_BYTES)
+            let prev = std.mem.replace(mut slot.body, .Some(move bh))
+            match move prev {
+                .Some(old_bh) => http.Client.close_body_quiet(move old_bh)
+                .None => ()
+            }
+            r
+        }
+        .None => .Ok(http.ClientBodyChunk { data: [], done: true })
+    }
+}
+
+priv fn live_next_event_slot(mut slot: LiveSlot) -> Option<StreamEvent> needs { http.Client } fails { AiError } {
+    loop {
+        if pop_pending(mut slot) is .Some(ev) {
+            return .Some(ev)
+        }
+        if slot.done {
+            return .None
+        }
+        if slot.provider == .Ollama && slot.chunk_pos < slot.chunk_buf.len() {
+            drain_ndjson_chunk(mut slot)?
+            continue
+        }
+        if slot.eof {
+            if slot.provider == .Ollama {
+                let fin = slot.framer.finish()
+                match fin {
+                    .Value { span, .. } => {
+                        let empty: [u8] = []
+                        let raw_bytes = slot.framer.value(empty, span)
+                        let raw_str = try { std.bytes.to_str(raw_bytes)? } catch {
+                            _ => {
+                                slot.done = true
+                                fail AiError.StreamProtocol { message: "invalid utf-8 at end of ndjson stream" }
+                            }
+                        }
+                        let _ = aiconnect.ollama.decode_ndjson_value(raw_str, mut slot.pending)
+                    }
+                    .Invalid { at, .. } => {
+                        slot.done = true
+                        fail AiError.StreamProtocol { message: "truncated ndjson stream at offset $at" }
+                    }
+                    .NeedMore | .Eof => ()
+                }
+            } else if !slot.done {
+                decode_sse_chunk(mut slot, std.bytes.of_str("\n\n").view_of())?
+            }
+            slot.done = true
+            continue
+        }
+        match read_slot_body(mut slot) {
+            .Ok(chunk) => {
+                if chunk.done {
+                    slot.eof = true
+                }
+                if chunk.data.len() > 0u64 {
+                    if slot.provider == .Ollama {
+                        slot.chunk_buf = chunk.data
+                        slot.chunk_pos = 0u64
+                        drain_ndjson_chunk(mut slot)?
+                    } else {
+                        decode_sse_chunk(mut slot, chunk.data.view_of())?
+                    }
+                }
+            }
+            .Err(ce) => {
+                slot.done = true
+                fail aiconnect.transport.classify_client_error(ce)
+            }
+        }
+    }
+}
+
+/// Live HTTP-backed `Ai` layer over `http.Client` and `std.sys.Clock`.
+pub layer Ai.Live: Ai needs { http.Client, std.sys.Clock } {
+    let store: std.sync.Shared<std.sync.Mutex<LiveState>> = live_state_new()
+    defer live_state_shutdown(move store)
+
+    fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
+        validate_request(model, req, false)?
+        let model_id = resolve_model_id(model, req)
+        let (url, body, forced_tool) = encode_provider_request(model, model_id, req, false)
+        let (raw_body, attempts) = aiconnect.transport.post_json_with_retry(
+            url,
+            body,
+            model.provider,
+            model.api_key,
+            model.default_headers,
+            model.timeout_ms,
+            model.max_retries,
+            model.retry_base_ms,
+            model.max_retry_ms,
+        )?
+        let parsed = match model.provider {
+            .OpenAI | .OpenRouter | .Compat => aiconnect.openai.decode_response(raw_body, model_id, ProviderKind.as_str(model.provider))
+            .Anthropic => aiconnect.anthropic.decode_response(raw_body, model_id, forced_tool)
+            .Google => aiconnect.google.decode_response(raw_body, model_id)
+            .Ollama => aiconnect.ollama.decode_response(raw_body, model_id)
+        }
+        match parsed {
+            .Ok(resp) => {
+                let out = move resp
+                out.attempts = attempts
+                move out
+            }
+            .Err(err) => fail err
+        }
+    }
+
+    fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
+        validate_request(model, req, true)?
+        let model_id = resolve_model_id(model, req)
+        let (url, body, _) = encode_provider_request(model, model_id, req, true)
+        let (opened, _) = aiconnect.transport.open_stream_with_retry(
+            url,
+            body,
+            model.provider,
+            model.api_key,
+            model.default_headers,
+            model.timeout_ms,
+            model.max_retries,
+            model.retry_base_ms,
+            model.max_retry_ms,
+        )?
+        let (_, _, bh) = http.OpenedResponse.into_parts(move opened)
+        live_insert_slot(store, model.provider, move bh)
+    }
+
+    fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
+        if handle.is_stub {
+            fail AiError.InvalidRequest { message: "stream handle belongs to Ai.Stub, not Ai.Live" }
+        }
+        let slot_opt = live_checkout_slot(store, handle.slot, handle.gen, handle.issuer)
+        let .Some(slot) = move slot_opt else {
+            fail AiError.InvalidRequest { message: "stream handle is closed or belongs to another Ai.Live instance" }
+        }
+        let res = try live_next_event_slot(mut slot)
+        live_checkin_slot(store, handle.slot, move slot)
+        res?
+    }
+
+    fn close_stream(move handle: StreamHandle) {
+        let StreamHandle { is_stub, issuer, slot, gen, .. } = move handle
+        if !is_stub {
+            live_release_slot(store, slot, gen, issuer)
+        }
+    }
+}
+
+/// Middleware layer that retries eligible failures against `backup`.
+pub layer Ai.Fallback(backup: Model): Ai needs { Ai } {
+    fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
+        match try Ai.generate(model, req) {
+            .Ok(resp) => move resp
+            .Err(err) => {
+                if AiError.is_fallback_eligible(err) {
+                    let fb_resp = Ai.generate(backup, req)?
+                    fb_resp.used_fallback = true
+                    move fb_resp
+                } else {
+                    fail err
+                }
+            }
+        }
+    }
+
+    fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
+        match try Ai.open_stream(model, req) {
+            .Ok(h) => move h
+            .Err(err) => {
+                if AiError.is_fallback_eligible(err) {
+                    let fb = Ai.open_stream(backup, req)?
+                    fb.used_fallback = true
+                    move fb
+                } else {
+                    fail err
+                }
+            }
+        }
+    }
+
+    fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
+        Ai.next_event(mut handle)?
+    }
+
+    fn close_stream(move handle: StreamHandle) {
+        Ai.close_stream(move handle)
+    }
+}
+
+/// Structured logging middleware emitting timing, token usage, and failure metadata via `std.Log`.
+pub layer Ai.Log: Ai needs { Ai, std.Log, std.sys.Clock } {
+    fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
+        let start = std.sys.Clock.now()
+        let prov = ProviderKind.as_str(model.provider)
+        let model_id = resolve_model_id(model, req)
+        match try Ai.generate(model, req) {
+            .Ok(resp) => {
+                let now = std.sys.Clock.now()
+                let elapsed_ms = if now >= start { (now - start) / 1_000_000u64 } else { 0u64 }
+                std.Log.info("aiconnect.generate", [
+                    .Str("provider", prov),
+                    .Str("model", model_id),
+                    .Uint("attempts", resp.attempts),
+                    .Uint("input_tokens", resp.usage.input_tokens),
+                    .Uint("output_tokens", resp.usage.output_tokens),
+                    .Uint("duration_ms", elapsed_ms),
+                    .Bool("used_fallback", resp.used_fallback),
+                ])
+                move resp
+            }
+            .Err(err) => {
+                let now = std.sys.Clock.now()
+                let elapsed_ms = if now >= start { (now - start) / 1_000_000u64 } else { 0u64 }
+                std.Log.warn("aiconnect.generate.failed", [
+                    .Str("provider", prov),
+                    .Str("model", model_id),
+                    .Uint("duration_ms", elapsed_ms),
+                    .Str("error", AiError.message(err)),
+                ])
+                fail err
+            }
+        }
+    }
+
+    fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
+        let prov = ProviderKind.as_str(model.provider)
+        let model_id = resolve_model_id(model, req)
+        match try Ai.open_stream(model, req) {
+            .Ok(h) => {
+                std.Log.info("aiconnect.stream.open", [
+                    .Str("provider", prov),
+                    .Str("model", model_id),
+                ])
+                move h
+            }
+            .Err(err) => {
+                std.Log.warn("aiconnect.stream.failed", [
+                    .Str("provider", prov),
+                    .Str("model", model_id),
+                    .Str("error", AiError.message(err)),
+                ])
+                fail err
+            }
+        }
+    }
+
+    fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
+        Ai.next_event(mut handle)?
+    }
+
+    fn close_stream(move handle: StreamHandle) {
+        Ai.close_stream(move handle)
+    }
+}
+
+priv fn stub_next_reply(
+    store: view std.sync.Shared<std.sync.Mutex<StubState>>,
+    model: Model,
+    req: GenerateRequest,
+) -> Option<StubReply> {
+    std.sync.Shared.with_mutex<StubState, Option<StubReply>>(store, |mut st: StubState| -> Option<StubReply> {
+        st.recorded.push((model.clone(), req.clone()))
+        if st.reply_cursor < st.replies.len() {
+            let r = st.replies[st.reply_cursor].clone()
+            st.reply_cursor += 1u64
+            .Some(r)
+        } else {
+            .None
+        }
+    })
+}
+
+/// High-level offline stub layer requiring neither `http.Client` nor `std.sys.Clock`.
+pub layer Ai.Stub(move replies: Vec<StubReply>): Ai, AiStubCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<StubState>> = stub_state_new(move replies)
+
+    fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
+        let model_id = resolve_model_id(model, req)
+        let reply_opt = stub_next_reply(store, model, req)
+        let .Some(reply) = reply_opt else {
+            fail AiError.InvalidResponse { message: "Ai.Stub has no queued replies left", raw: "" }
+        }
+        match reply {
+            .Text(t) => GenerateResponse {
+                text: t.clone(),
+                response_messages: [Message.assistant(t)],
+                finish_reason: .Stop,
+                model: model_id,
+                provider: ProviderKind.as_str(model.provider),
+                attempts: 1,
+                steps: 1,
+            }
+            .Response(r) => r
+            .Stream(evs) => {
+                let text_buf = std.text.Builder.new()
+                let reasoning_buf = std.text.Builder.new()
+                let usage = Usage {}
+                let finish = FinishReason.Stop
+                for i in 0..evs.len() {
+                    match evs[i] {
+                        .TextDelta(d) => text_buf.push_str(d)
+                        .ReasoningDelta(r) => reasoning_buf.push_str(r)
+                        .UsageUpdate(u) => usage = u
+                        .Done(fr) => finish = fr
+                        .Error(msg) => fail AiError.StreamProtocol { message: msg.clone() }
+                        .ToolCallDelta { .. } => ()
+                    }
+                }
+                let text = text_buf.finish()
+                let reasoning = reasoning_buf.finish()
+                GenerateResponse {
+                    text: text.clone(),
+                    reasoning: reasoning.clone(),
+                    response_messages: [build_assistant_message(reasoning, text, [])],
+                    usage,
+                    finish_reason: finish,
+                    model: model_id,
+                    provider: ProviderKind.as_str(model.provider),
+                    attempts: 1,
+                    steps: 1,
+                }
+            }
+            .Err(err) => fail err
+        }
+    }
+
+    fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
+        let reply_opt = stub_next_reply(store, model, req)
+        let .Some(reply) = reply_opt else {
+            fail AiError.InvalidResponse { message: "Ai.Stub has no queued replies left", raw: "" }
+        }
+        let events: Vec<StreamEvent> = match reply {
+            .Stream(evs) => evs
+            .Text(t) => [.TextDelta(t), .Done(.Stop)]
+            .Response(r) => {
+                let out: Vec<StreamEvent> = []
+                if !r.reasoning.is_empty() { out.push(.ReasoningDelta(r.reasoning)) }
+                if !r.text.is_empty() { out.push(.TextDelta(r.text)) }
+                if r.usage.total_tokens > 0 || r.usage.input_tokens > 0 || r.usage.output_tokens > 0 {
+                    out.push(.UsageUpdate(r.usage))
+                }
+                out.push(.Done(r.finish_reason))
+                out
+            }
+            .Err(err) => fail err
+        }
+        let (issuer, slot) = std.sync.Shared.with_mutex<StubState, (u64, u64)>(store, |mut st: StubState| -> (u64, u64) {
+            let s = st.streams.len()
+            st.streams.push((events.clone(), 0u64))
+            (st.issuer, s)
+        })
+        StreamHandle { is_stub: true, issuer, slot, gen: 1u64 }
+    }
+
+    fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
+        if !handle.is_stub {
+            fail AiError.InvalidRequest { message: "stream handle belongs to Ai.Live, not Ai.Stub" }
+        }
+        let res: Result<Option<StreamEvent>, AiError> = std.sync.Shared.with_mutex<StubState, Result<Option<StreamEvent>, AiError>>(
+            store,
+            |mut st: StubState| -> Result<Option<StreamEvent>, AiError> {
+                if handle.issuer != st.issuer {
+                    return .Err(.InvalidRequest { message: "stream handle belongs to a different Ai.Stub instance" })
+                }
+                if handle.slot >= st.streams.len() {
+                    return .Ok(.None)
+                }
+                let pos = st.streams[handle.slot].1
+                if pos < st.streams[handle.slot].0.len() {
+                    let ev = st.streams[handle.slot].0[pos].clone()
+                    st.streams[handle.slot].1 = pos + 1u64
+                    .Ok(.Some(ev))
+                } else {
+                    .Ok(.None)
+                }
+            },
+        )
+        res?
+    }
+
+    fn close_stream(move handle: StreamHandle) {
+        let StreamHandle { is_stub, issuer, slot, .. } = move handle
+        if is_stub {
+            std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| {
+                if issuer == st.issuer && slot < st.streams.len() {
+                    st.streams[slot].0.clear()
+                    st.streams[slot].1 = 0u64
+                }
+            })
+        }
+    }
+
+    fn push(reply: StubReply) {
+        std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| {
+            st.replies.push(reply.clone())
+        })
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex<StubState, ()>(store, |mut st: StubState| {
+            st.replies.clear()
+            st.reply_cursor = 0u64
+            st.recorded.clear()
+            st.streams.clear()
+        })
+    }
+
+    fn calls() -> Vec<(Model, GenerateRequest)> {
+        std.sync.Shared.with_mutex<StubState, Vec<(Model, GenerateRequest)>>(store, |mut st: StubState| -> Vec<(Model, GenerateRequest)> {
+            let out: Vec<(Model, GenerateRequest)> = []
+            for i in 0..st.recorded.len() {
+                out.push((st.recorded[i].0.clone(), st.recorded[i].1.clone()))
+            }
+            out
+        })
+    }
+
+    fn call_count() -> u64 {
+        std.sync.Shared.with_mutex<StubState, u64>(store, |mut st: StubState| -> u64 {
+            st.recorded.len()
+        })
+    }
+}

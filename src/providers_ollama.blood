@@ -8,98 +8,239 @@ pub fn chat_endpoint(base_url: str) -> str {
 }
 
 pub fn encode_request(model: str, req: aiconnect.GenerateRequest, stream: bool) -> str {
-    let out = std.text.Builder.new()
-    out.push_str("{\"model\":")
-    out.push_str(aiconnect.json.quote(model))
-    out.push_str(",\"stream\":")
-    out.push_str(if stream { "true" } else { "false" })
-    out.push_str(",\"messages\":[")
-    let first = true
+    let msgs = aiconnect.normalize_tool_messages(req.messages)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_bool("stream", stream)
+    w.key("messages")
+    w.begin_array()
     if !req.system.trim().is_empty() {
-        out.push_str("{\"role\":\"system\",\"content\":")
-        out.push_str(aiconnect.json.quote(req.system))
-        out.push_byte('}')
-        first = false
+        w.begin_object()
+        w.field_str("role", "system")
+        w.field_str("content", req.system)
+        w.end_object()
     }
-    for i in 0..req.messages.len() {
-        let m = req.messages[i]
-        if !first { out.push_byte(',') }
-        first = false
-        out.push_str("{\"role\":")
-        out.push_str(aiconnect.json.quote(aiconnect.Role.as_str(m.role)))
-        out.push_str(",\"content\":")
-        out.push_str(aiconnect.json.quote(m.content))
-        out.push_byte('}')
+    for i in 0..msgs.len() {
+        encode_message(mut w, msgs[i])
     }
-    out.push_byte(']')
-    if req.json_mode {
-        out.push_str(",\"format\":\"json\"")
+    w.end_array()
+
+    if req.response_schema is .Some(rs) {
+        aiconnect.json.write_raw_or_empty_obj(mut w, "format", rs.schema_json)
+    } else if req.json_mode {
+        w.field_str("format", "json")
     }
-    if req.temperature.is_some() || req.max_tokens.is_some() {
-        out.push_str(",\"options\":{")
-        let ofirst = true
+    if !req.tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        for i in 0..req.tools.len() {
+            let td = req.tools[i]
+            w.begin_object()
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", td.name)
+            w.field_str("description", td.description)
+            aiconnect.json.write_raw_or_empty_obj(mut w, "parameters", td.parameters_json)
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if req.temperature.is_some() || req.max_tokens.is_some() || !req.stop_sequences.is_empty() {
+        w.key("options")
+        w.begin_object()
         if req.temperature is .Some(t) {
-            out.push_str("\"temperature\":$t")
-            ofirst = false
+            w.field_f64("temperature", t)
         }
         if req.max_tokens is .Some(mt) {
-            if !ofirst { out.push_byte(',') }
-            out.push_str("\"num_predict\":$mt")
+            w.field_u64("num_predict", mt)
         }
-        out.push_byte('}')
+        if !req.stop_sequences.is_empty() {
+            w.key("stop")
+            w.begin_array()
+            for i in 0..req.stop_sequences.len() {
+                w.str(req.stop_sequences[i])
+            }
+            w.end_array()
+        }
+        w.end_object()
     }
-    out.push_byte('}')
-    out.finish()
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_message(mut w: std.json.Writer, m: aiconnect.Message) {
+    // Emit any embedded tool results first (from normalized user+tool turns), then the main turn.
+    let has_non_tool_result = false
+    for i in 0..m.parts.len() {
+        match m.parts[i] {
+            .ToolResult { name, content, .. } => {
+                w.begin_object()
+                w.field_str("role", "tool")
+                if !name.is_empty() {
+                    w.field_str("tool_name", name)
+                }
+                w.field_str("content", content)
+                w.end_object()
+            }
+            _ => has_non_tool_result = true
+        }
+    }
+    if !has_non_tool_result {
+        return
+    }
+    let text = aiconnect.Message.text(m)
+    let tool_calls = aiconnect.Message.tool_calls(m)
+    let images: Vec<str> = []
+    for i in 0..m.parts.len() {
+        match m.parts[i] {
+            .ImageBase64 { data, .. } => images.push(data.clone())
+            _ => ()
+        }
+    }
+    w.begin_object()
+    w.field_str("role", aiconnect.Role.as_str(m.role))
+    w.field_str("content", text)
+    if !images.is_empty() {
+        w.key("images")
+        w.begin_array()
+        for i in 0..images.len() {
+            w.str(images[i])
+        }
+        w.end_array()
+    }
+    if !tool_calls.is_empty() {
+        w.key("tool_calls")
+        w.begin_array()
+        for i in 0..tool_calls.len() {
+            let tc = tool_calls[i]
+            w.begin_object()
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", tc.name)
+            aiconnect.json.write_raw_or_empty_obj(mut w, "arguments", tc.arguments_json)
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
 }
 
 pub fn decode_response(raw_body: str, fallback_model: str) -> Result<aiconnect.GenerateResponse, aiconnect.AiError> {
-    let val = match aiconnect.json.parse(raw_body) {
+    let val = match try std.json.Value.parse(raw_body) {
         .Ok(v) => v
-        .Err(msg) => return .Err(.InvalidResponse { message: "invalid ollama json: $msg", raw: raw_body.clone() })
+        .Err(bad) => return .Err(.InvalidResponse {
+            message: "invalid ollama json at offset ${bad.at}",
+            raw: raw_body.clone(),
+        })
     }
-    let model = val.get("model").and_then({ move x => x.as_str() }) ?? fallback_model.clone()
-    let text = val.get("message").and_then({ move m => m.get("content").and_then({ move x => x.as_str() }) }) ?? ""
-    let reasoning = val.get("message").and_then({ move m => m.get("thinking").and_then({ move x => x.as_str() }) }) ?? ""
-    let inp = val.get("prompt_eval_count").and_then({ move x => x.as_u64() }) ?? 0
-    let out = val.get("eval_count").and_then({ move x => x.as_u64() }) ?? 0
-    let done = val.get("done").and_then({ move x => x.as_bool() }) ?? true
+    let model = aiconnect.json.get_str(val, "model") ?? fallback_model.clone()
+    let text = ""
+    let reasoning = ""
+    let tool_calls: Vec<aiconnect.ToolCall> = []
+    if val.get_view("message") is .Some(m) {
+        text = aiconnect.json.get_str(m, "content") ?? ""
+        reasoning = aiconnect.json.get_str(m, "thinking") ?? ""
+        decode_tool_calls(m, mut tool_calls)
+    }
+    let inp = aiconnect.json.get_u64(val, "prompt_eval_count") ?? 0
+    let out = aiconnect.json.get_u64(val, "eval_count") ?? 0
+    let done = aiconnect.json.get_bool(val, "done") ?? true
+    let fr = if !tool_calls.is_empty() {
+        aiconnect.FinishReason.ToolCalls
+    } else if done {
+        aiconnect.FinishReason.Stop
+    } else {
+        aiconnect.FinishReason.Unknown
+    }
+    let resp_msg = aiconnect.build_assistant_message(reasoning, text, tool_calls)
     .Ok(aiconnect.GenerateResponse {
         text,
         reasoning,
+        tool_calls,
+        response_messages: [resp_msg],
         usage: aiconnect.Usage { input_tokens: inp, output_tokens: out, total_tokens: inp + out },
-        finish_reason: if done { .Stop } else { .Unknown },
+        finish_reason: fr,
         model,
         provider: "ollama",
         attempts: 1,
+        steps: 1,
         raw_body: raw_body.clone(),
     })
 }
 
-pub fn decode_ndjson_stream(raw_body: str) -> Vec<aiconnect.StreamEvent> {
-    let lines = aiconnect.sse.parse_ndjson_lines(raw_body)
-    let events: Vec<aiconnect.StreamEvent> = []
-    for i in 0..lines.len() {
-        let val = match aiconnect.json.parse(lines[i]) {
-            .Ok(v) => v
-            .Err(msg) => { events.push(.Error("invalid ollama ndjson: $msg")); continue }
-        }
-        if val.get("message") is .Some(m) {
-            if m.get("thinking").and_then({ move x => x.as_str() }) is .Some(th) {
-                if !th.is_empty() { events.push(.ReasoningDelta(th)) }
-            }
-            if m.get("content").and_then({ move x => x.as_str() }) is .Some(c) {
-                if !c.is_empty() { events.push(.TextDelta(c)) }
-            }
-        }
-        let done = val.get("done").and_then({ move x => x.as_bool() }) ?? false
-        if done {
-            let inp = val.get("prompt_eval_count").and_then({ move x => x.as_u64() }) ?? 0
-            let out = val.get("eval_count").and_then({ move x => x.as_u64() }) ?? 0
-            if inp > 0 || out > 0 {
-                events.push(.UsageUpdate(aiconnect.Usage { input_tokens: inp, output_tokens: out, total_tokens: inp + out }))
-            }
-            events.push(.Done(.Stop))
+/// Decode one NDJSON JSON object produced by `std.json.Framer` into `out`.
+/// Returns `true` when `done: true` or an `error` field ends the stream.
+pub fn decode_ndjson_value(raw_json: str, mut out: Vec<aiconnect.StreamEvent>) -> bool {
+    let val = match try std.json.Value.parse(raw_json) {
+        .Ok(v) => v
+        .Err(bad) => {
+            out.push(.Error("invalid ollama ndjson at offset ${bad.at}"))
+            return true
         }
     }
-    events
+    if aiconnect.json.get_str(val, "error") is .Some(err_msg) {
+        out.push(.Error(err_msg))
+        return true
+    }
+    let tool_calls: Vec<aiconnect.ToolCall> = []
+    if val.get_view("message") is .Some(m) {
+        if aiconnect.json.get_str(m, "thinking") is .Some(th) {
+            if !th.is_empty() { out.push(.ReasoningDelta(th)) }
+        }
+        if aiconnect.json.get_str(m, "content") is .Some(c) {
+            if !c.is_empty() { out.push(.TextDelta(c)) }
+        }
+        decode_tool_calls(m, mut tool_calls)
+        for i in 0..tool_calls.len() {
+            let tc = tool_calls[i]
+            out.push(.ToolCallDelta {
+                index: i,
+                id: tc.id.clone(),
+                name: tc.name.clone(),
+                arguments_delta: tc.arguments_json.clone(),
+            })
+        }
+    }
+    let done = aiconnect.json.get_bool(val, "done") ?? false
+    if done {
+        let inp = aiconnect.json.get_u64(val, "prompt_eval_count") ?? 0
+        let out_toks = aiconnect.json.get_u64(val, "eval_count") ?? 0
+        if inp > 0 || out_toks > 0 {
+            out.push(.UsageUpdate(aiconnect.Usage {
+                input_tokens: inp,
+                output_tokens: out_toks,
+                total_tokens: inp + out_toks,
+            }))
+        }
+        out.push(.Done(if !tool_calls.is_empty() { .ToolCalls } else { .Stop }))
+        return true
+    }
+    false
+}
+
+priv fn decode_tool_calls(m: std.json.Value, mut out: Vec<aiconnect.ToolCall>) {
+    if m.get_view("tool_calls") is .Some(tcs) {
+        let n = tcs.len()
+        for i in 0..n {
+            if tcs.at_view(i) is .Some(tc) {
+                let id = aiconnect.json.get_str(tc, "id") ?? "ollama_call_${i}"
+                let name = ""
+                let args = "{}"
+                if tc.get_view("function") is .Some(f) {
+                    name = aiconnect.json.get_str(f, "name") ?? ""
+                    match f.get_view("arguments") {
+                        .Some(av) => {
+                            args = av.as_str() ?? std.json.Value.encode(av)
+                        }
+                        .None => ()
+                    }
+                }
+                out.push(aiconnect.ToolCall { id, name, arguments_json: args })
+            }
+        }
+    }
 }

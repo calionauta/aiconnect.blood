@@ -22,14 +22,16 @@ pub fn lower_ascii(s: str) -> str {
     try { out.to_str()? } catch { _ => s.clone() }
 }
 
-pub fn ProviderKind.from_str(s: str) -> ProviderKind {
+/// Parse a provider identifier strictly, failing fast on unknown values.
+pub fn ProviderKind.parse(s: str) -> ProviderKind fails { AiError } {
     match lower_ascii(s.trim()) {
         "openai" => .OpenAI
         "anthropic" | "claude" => .Anthropic
         "google" | "gemini" => .Google
         "openrouter" => .OpenRouter
         "ollama" => .Ollama
-        _ => .Compat
+        "compat" | "openai-compatible" | "openai-compat" => .Compat
+        _ => fail AiError.MissingConfig { message: "unknown provider: ${s.trim()}" }
     }
 }
 
@@ -51,19 +53,329 @@ pub fn ProviderKind.default_base_url(p: ProviderKind) -> str {
         .Google => "https://generativelanguage.googleapis.com/v1beta"
         .OpenRouter => "https://openrouter.ai/api/v1"
         .Ollama => "http://127.0.0.1:11434"
-        .Compat => "http://127.0.0.1:8080/v1"
+        .Compat => ""
     }
 }
 
-pub fn ProviderKind.env_key_name(p: ProviderKind) -> str {
+/// Candidate environment variable names checked in order for API credentials.
+pub fn ProviderKind.env_key_names(p: ProviderKind) -> Vec<str> {
     match p {
-        .OpenAI => "OPENAI_API_KEY"
-        .Anthropic => "ANTHROPIC_API_KEY"
-        .Google => "GEMINI_API_KEY"
-        .OpenRouter => "OPENROUTER_API_KEY"
-        .Ollama => "OLLAMA_HOST"
-        .Compat => "COMPAT_API_KEY"
+        .OpenAI => ["OPENAI_API_KEY"]
+        .Anthropic => ["ANTHROPIC_API_KEY"]
+        .Google => ["GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"]
+        .OpenRouter => ["OPENROUTER_API_KEY"]
+        .Ollama => []
+        .Compat => ["COMPAT_API_KEY"]
     }
+}
+
+/// Candidate environment variable names checked in order for base URL overrides.
+pub fn ProviderKind.env_base_url_names(p: ProviderKind) -> Vec<str> {
+    match p {
+        .OpenAI => ["OPENAI_BASE_URL"]
+        .Anthropic => ["ANTHROPIC_BASE_URL"]
+        .Google => ["GEMINI_BASE_URL", "GOOGLE_GENERATIVE_AI_BASE_URL"]
+        .OpenRouter => ["OPENROUTER_BASE_URL"]
+        .Ollama => ["OLLAMA_HOST"]
+        .Compat => ["COMPAT_BASE_URL"]
+    }
+}
+
+/// True when the provider requires an API key for requests.
+pub fn ProviderKind.requires_api_key(p: ProviderKind) -> bool {
+    match p {
+        .OpenAI | .Anthropic | .Google | .OpenRouter => true
+        .Ollama | .Compat => false
+    }
+}
+
+/// Declared model capabilities used by pre-flight validation and wire encoders.
+@derive(Eq, Show, Copy)
+pub struct ModelCapabilities {
+    pub tools: bool = true,
+    pub structured_output: bool = true,
+    pub reasoning: bool = false,
+    pub temperature: bool = true,
+    pub streaming: bool = true,
+    pub vision: bool = true,
+    pub prompt_caching: bool = false,
+    pub use_max_completion_tokens: bool = false,
+}
+
+/// Return true for OpenAI reasoning model families that reject `temperature` and `max_tokens`.
+pub fn is_openai_reasoning_model(model: str) -> bool {
+    let lower = lower_ascii(model.trim())
+    let slash_opt: Option<u64> = try lower.find("/")
+    let id = match slash_opt {
+        .Some(idx) => if idx + 1 < lower.len() { lower[idx + 1..lower.len()].clone() } else { lower }
+        .None => lower
+    }
+    id.starts_with("o1") || id.starts_with("o3") || id.starts_with("o4") || id.starts_with("gpt-5")
+}
+
+/// Infer default capabilities from provider family and model identifier.
+pub fn ModelCapabilities.for_model(provider: ProviderKind, model: str) -> ModelCapabilities {
+    match provider {
+        .OpenAI | .OpenRouter | .Compat => {
+            if (provider == .OpenAI || provider == .OpenRouter) && is_openai_reasoning_model(model) {
+                ModelCapabilities {
+                    tools: true,
+                    structured_output: true,
+                    reasoning: true,
+                    temperature: false,
+                    streaming: true,
+                    vision: true,
+                    prompt_caching: false,
+                    use_max_completion_tokens: true,
+                }
+            } else {
+                ModelCapabilities {}
+            }
+        }
+        .Anthropic => {
+            let lower = lower_ascii(model.trim())
+            let reasoning = lower.contains("3-7") || lower.contains("3.7")
+                || lower.contains("claude-4") || lower.contains("sonnet-4")
+                || lower.contains("opus-4") || lower.contains("haiku-4")
+                || lower.contains("4-")
+            ModelCapabilities {
+                tools: true,
+                structured_output: true,
+                reasoning,
+                temperature: true,
+                streaming: true,
+                vision: true,
+                prompt_caching: true,
+                use_max_completion_tokens: false,
+            }
+        }
+        .Google => {
+            let lower = lower_ascii(model.trim())
+            let reasoning = lower.contains("2.5") || lower.contains("gemini-3") || lower.contains("thinking")
+            ModelCapabilities {
+                tools: true,
+                structured_output: true,
+                reasoning,
+                temperature: true,
+                streaming: true,
+                vision: true,
+                prompt_caching: false,
+                use_max_completion_tokens: false,
+            }
+        }
+        .Ollama => ModelCapabilities {
+            tools: true,
+            structured_output: true,
+            reasoning: true,
+            temperature: true,
+            streaming: true,
+            vision: true,
+            prompt_caching: false,
+            use_max_completion_tokens: false,
+        }
+    }
+}
+
+/// Configured provider + model target.
+@derive(Eq, Show)
+pub struct Model {
+    pub provider: ProviderKind,
+    pub model: str,
+    pub base_url: str = "",
+    pub api_key: str = "",
+    pub timeout_ms: u64 = 75_000,
+    pub max_retries: u64 = 2,
+    pub retry_base_ms: u64 = 700,
+    pub max_retry_ms: u64 = 4_000,
+    pub default_headers: Vec<(str, str)> = [],
+    pub capabilities: ModelCapabilities = ModelCapabilities {},
+}
+
+/// Fluent builder for constructing a validated `Model` without touching `std.sys.Env`.
+@derive(Eq, Show)
+pub struct ModelBuilder {
+    priv inner: Model,
+}
+
+pub fn Model.new(provider: ProviderKind, model: str) -> ModelBuilder {
+    let trimmed = model.trim().clone()
+    ModelBuilder {
+        inner: Model {
+            provider,
+            model: trimmed.clone(),
+            base_url: ProviderKind.default_base_url(provider),
+            capabilities: ModelCapabilities.for_model(provider, trimmed),
+        },
+    }
+}
+
+pub fn ModelBuilder.with_api_key(move b: ModelBuilder, api_key: str) -> ModelBuilder {
+    b.inner.api_key = api_key.trim().clone()
+    move b
+}
+
+pub fn ModelBuilder.with_base_url(move b: ModelBuilder, base_url: str) -> ModelBuilder {
+    b.inner.base_url = base_url.trim().clone()
+    move b
+}
+
+pub fn ModelBuilder.with_timeout_ms(move b: ModelBuilder, timeout_ms: u64) -> ModelBuilder {
+    b.inner.timeout_ms = timeout_ms
+    move b
+}
+
+pub fn ModelBuilder.with_max_retries(move b: ModelBuilder, max_retries: u64) -> ModelBuilder {
+    b.inner.max_retries = max_retries
+    move b
+}
+
+pub fn ModelBuilder.with_retry_base_ms(move b: ModelBuilder, retry_base_ms: u64) -> ModelBuilder {
+    b.inner.retry_base_ms = retry_base_ms
+    move b
+}
+
+pub fn ModelBuilder.with_max_retry_ms(move b: ModelBuilder, max_retry_ms: u64) -> ModelBuilder {
+    b.inner.max_retry_ms = max_retry_ms
+    move b
+}
+
+pub fn ModelBuilder.with_header(move b: ModelBuilder, key: str, value: str) -> ModelBuilder {
+    b.inner.default_headers.push((key.clone(), value.clone()))
+    move b
+}
+
+pub fn ModelBuilder.with_capabilities(move b: ModelBuilder, caps: ModelCapabilities) -> ModelBuilder {
+    b.inner.capabilities = caps
+    move b
+}
+
+/// Validate and finalize the `Model`, failing fast on missing configuration.
+pub fn ModelBuilder.build(move b: ModelBuilder) -> Model fails { AiError } {
+    validate_model(b.inner)?
+    move b.inner
+}
+
+priv fn first_env_var(names: Vec<str>) -> Option<str> needs { std.sys.Env } {
+    for i in 0..names.len() {
+        match std.sys.Env.var_non_empty(names[i]) {
+            .Some(v) => return .Some(v.trim().clone())
+            .None => ()
+        }
+    }
+    .None
+}
+
+priv fn model_from_env_provider(provider: ProviderKind, model: str) -> Model needs { std.sys.Env } fails { AiError } {
+    let trimmed_model = model.trim().clone()
+    if trimmed_model.is_empty() {
+        fail AiError.MissingConfig { message: "model is required" }
+    }
+    let key = first_env_var(ProviderKind.env_key_names(provider)) ?? ""
+    let base_url = first_env_var(ProviderKind.env_base_url_names(provider))
+        ?? ProviderKind.default_base_url(provider)
+    let m = Model {
+        provider,
+        model: trimmed_model.clone(),
+        base_url,
+        api_key: key,
+        capabilities: ModelCapabilities.for_model(provider, trimmed_model),
+    }
+    validate_model(m)?
+    move m
+}
+
+/// Resolve a model from a `"provider/model"` spec and environment variables.
+/// Splits on the first `'/'` so OpenRouter IDs like `"openrouter/openai/gpt-4o-mini"` stay intact.
+pub fn Model.from_env(spec: str) -> Model needs { std.sys.Env } fails { AiError } {
+    let trimmed = spec.trim()
+    let sep_opt: Option<u64> = try trimmed.find("/")
+    let .Some(idx) = sep_opt else {
+        fail AiError.MissingConfig { message: "model spec must use 'provider/model' format: $trimmed" }
+    }
+    let prov_str = trimmed[0..idx].trim()
+    let model_id = if idx + 1 < trimmed.len() { trimmed[idx + 1..trimmed.len()].trim() } else { "" }
+    if prov_str.is_empty() || model_id.is_empty() {
+        fail AiError.MissingConfig { message: "model spec must use 'provider/model' format: $trimmed" }
+    }
+    let provider = ProviderKind.parse(prov_str)?
+    model_from_env_provider(provider, model_id)?
+}
+
+pub fn Model.openai(model: str) -> Model needs { std.sys.Env } fails { AiError } {
+    model_from_env_provider(.OpenAI, model)?
+}
+
+pub fn Model.anthropic(model: str) -> Model needs { std.sys.Env } fails { AiError } {
+    model_from_env_provider(.Anthropic, model)?
+}
+
+pub fn Model.google(model: str) -> Model needs { std.sys.Env } fails { AiError } {
+    model_from_env_provider(.Google, model)?
+}
+
+pub fn Model.openrouter(model: str) -> Model needs { std.sys.Env } fails { AiError } {
+    model_from_env_provider(.OpenRouter, model)?
+}
+
+pub fn Model.ollama(model: str) -> Model needs { std.sys.Env } fails { AiError } {
+    model_from_env_provider(.Ollama, model)?
+}
+
+pub fn Model.compat(model: str) -> Model needs { std.sys.Env } fails { AiError } {
+    model_from_env_provider(.Compat, model)?
+}
+
+pub fn Model.with_api_key(move m: Model, api_key: str) -> Model {
+    m.api_key = api_key.trim().clone()
+    move m
+}
+
+pub fn Model.with_base_url(move m: Model, base_url: str) -> Model {
+    m.base_url = base_url.trim().clone()
+    move m
+}
+
+pub fn Model.with_timeout_ms(move m: Model, timeout_ms: u64) -> Model {
+    m.timeout_ms = timeout_ms
+    move m
+}
+
+pub fn Model.with_max_retries(move m: Model, max_retries: u64) -> Model {
+    m.max_retries = max_retries
+    move m
+}
+
+pub fn Model.with_retry_base_ms(move m: Model, retry_base_ms: u64) -> Model {
+    m.retry_base_ms = retry_base_ms
+    move m
+}
+
+pub fn Model.with_max_retry_ms(move m: Model, max_retry_ms: u64) -> Model {
+    m.max_retry_ms = max_retry_ms
+    move m
+}
+
+pub fn Model.with_header(move m: Model, key: str, value: str) -> Model {
+    m.default_headers.push((key.clone(), value.clone()))
+    move m
+}
+
+pub fn Model.with_capabilities(move m: Model, caps: ModelCapabilities) -> Model {
+    m.capabilities = caps
+    move m
+}
+
+pub fn Model.effective_base_url(m: Model) -> str {
+    let raw = if m.base_url.trim().is_empty() {
+        ProviderKind.default_base_url(m.provider)
+    } else {
+        m.base_url.trim().clone()
+    }
+    let trimmed = raw
+    while trimmed.ends_with("/") {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    trimmed
 }
 
 /// Message role in a chat conversation.
@@ -100,167 +412,183 @@ pub struct ToolDef {
     pub parameters_json: str = r#"{"type":"object","properties":{}}"#,
 }
 
-/// A single chat message.
+/// Derive a `ToolDef` JSON Schema from a type implementing `std.JsonSchema` at compile time.
+pub fn ToolDef.of<T: std.JsonSchema>(name: str, description: str) -> ToolDef {
+    ToolDef {
+        name: name.clone(),
+        description: description.clone(),
+        parameters_json: std.json.Value.encode(T.json_schema()),
+    }
+}
+
+/// How the model should choose among provided tools.
+@derive(Eq, Show)
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Named(str),
+}
+
+/// Result returned by a tool handler inside `run_tools`.
+@derive(Eq, Show)
+pub enum ToolOutcome {
+    Output(str),
+    Error(str),
+    Pause { reason: str },
+}
+
+/// One typed part of a message (text, reasoning replay, media, or tool interaction).
+@derive(Eq, Show)
+pub enum ContentPart {
+    Text(str),
+    Reasoning { text: str, signature: str = "" },
+    ImageUrl { url: str, detail: str = "" },
+    ImageBase64 { media_type: str, data: str },
+    ToolCall(ToolCall),
+    ToolResult { tool_call_id: str, name: str, content: str, is_error: bool = false },
+}
+
+/// A single chat message holding one or more `ContentPart`s.
 @derive(Eq, Show)
 pub struct Message {
     pub role: Role,
-    pub content: str,
+    pub parts: Vec<ContentPart> = [],
     pub name: str = "",
-    pub tool_call_id: str = "",
-    pub tool_calls: Vec<ToolCall> = [],
 }
 
 pub fn Message.system(content: str) -> Message {
-    Message { role: .System, content: content.clone() }
+    Message { role: .System, parts: [.Text(content.clone())] }
 }
 
 pub fn Message.user(content: str) -> Message {
-    Message { role: .User, content: content.clone() }
+    Message { role: .User, parts: [.Text(content.clone())] }
 }
 
 pub fn Message.assistant(content: str) -> Message {
-    Message { role: .Assistant, content: content.clone() }
+    Message { role: .Assistant, parts: [.Text(content.clone())] }
+}
+
+pub fn Message.user_parts(move parts: Vec<ContentPart>) -> Message {
+    Message { role: .User, parts: move parts }
+}
+
+pub fn Message.assistant_parts(move parts: Vec<ContentPart>) -> Message {
+    Message { role: .Assistant, parts: move parts }
 }
 
 pub fn Message.tool(tool_call_id: str, name: str, content: str) -> Message {
-    Message { role: .Tool, content: content.clone(), name: name.clone(), tool_call_id: tool_call_id.clone() }
-}
-
-/// Token usage reported by a provider.
-@derive(Eq, Show, Copy)
-pub struct Usage {
-    pub input_tokens: u64 = 0,
-    pub output_tokens: u64 = 0,
-    pub total_tokens: u64 = 0,
-}
-
-/// Normalized completion termination reason.
-@derive(Eq, Show, Copy)
-pub enum FinishReason {
-    Stop,
-    Length,
-    ToolCalls,
-    ContentFilter,
-    Unknown,
-}
-
-pub fn FinishReason.from_str(s: str) -> FinishReason {
-    match lower_ascii(s.trim()) {
-        "stop" | "end_turn" | "stop_sequence" => .Stop
-        "length" | "max_tokens" => .Length
-        "tool_calls" | "tool_use" | "function_call" => .ToolCalls
-        "content_filter" | "safety" | "recitation" => .ContentFilter
-        _ => .Unknown
+    Message {
+        role: .Tool,
+        parts: [.ToolResult { tool_call_id: tool_call_id.clone(), name: name.clone(), content: content.clone(), is_error: false }],
+        name: name.clone(),
     }
 }
 
-/// Provider configuration for requests.
+pub fn Message.tool_error(tool_call_id: str, name: str, content: str) -> Message {
+    Message {
+        role: .Tool,
+        parts: [.ToolResult { tool_call_id: tool_call_id.clone(), name: name.clone(), content: content.clone(), is_error: true }],
+        name: name.clone(),
+    }
+}
+
+/// Concatenate all `Text` parts of a message.
+pub fn Message.text(m: Message) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..m.parts.len() {
+        match m.parts[i] {
+            .Text(t) => out.push_str(t)
+            _ => ()
+        }
+    }
+    out.finish()
+}
+
+/// Return all `ToolCall` parts inside a message.
+pub fn Message.tool_calls(m: Message) -> Vec<ToolCall> {
+    let out: Vec<ToolCall> = []
+    for i in 0..m.parts.len() {
+        match m.parts[i] {
+            .ToolCall(tc) => out.push(tc.clone())
+            _ => ()
+        }
+    }
+    out
+}
+
+/// True when the message includes any image/media content part.
+pub fn Message.has_media(m: Message) -> bool {
+    for i in 0..m.parts.len() {
+        match m.parts[i] {
+            .ImageUrl { .. } | .ImageBase64 { .. } => return true
+            _ => ()
+        }
+    }
+    false
+}
+
+/// JSON Schema specification for native structured output.
 @derive(Eq, Show)
-pub struct ClientConfig {
-    pub provider: ProviderKind,
-    pub base_url: str = "",
-    pub api_key: str = "",
-    pub model: str,
-    pub timeout_ms: u64 = 75_000,
-    pub max_retries: u64 = 1,
-    pub retry_base_ms: u64 = 700,
-    pub max_retry_ms: u64 = 2_000,
-    pub default_headers: Vec<(str, str)> = [],
+pub struct ResponseSchema {
+    pub name: str = "response",
+    pub schema_json: str,
 }
 
-pub fn ClientConfig.openai(api_key: str, model: str) -> ClientConfig {
-    ClientConfig {
-        provider: .OpenAI,
-        base_url: ProviderKind.default_base_url(.OpenAI),
-        api_key: api_key.clone(),
-        model: model.clone(),
+/// Derive a `ResponseSchema` from a type implementing `std.JsonSchema` at compile time.
+pub fn ResponseSchema.of<T: std.JsonSchema>(name: str) -> ResponseSchema {
+    ResponseSchema {
+        name: if name.trim().is_empty() { "response" } else { name.trim().clone() },
+        schema_json: std.json.Value.encode(T.json_schema()),
     }
 }
 
-pub fn ClientConfig.anthropic(api_key: str, model: str) -> ClientConfig {
-    ClientConfig {
-        provider: .Anthropic,
-        base_url: ProviderKind.default_base_url(.Anthropic),
-        api_key: api_key.clone(),
-        model: model.clone(),
-    }
-}
-
-pub fn ClientConfig.google(api_key: str, model: str) -> ClientConfig {
-    ClientConfig {
-        provider: .Google,
-        base_url: ProviderKind.default_base_url(.Google),
-        api_key: api_key.clone(),
-        model: model.clone(),
-    }
-}
-
-pub fn ClientConfig.openrouter(api_key: str, model: str) -> ClientConfig {
-    ClientConfig {
-        provider: .OpenRouter,
-        base_url: ProviderKind.default_base_url(.OpenRouter),
-        api_key: api_key.clone(),
-        model: model.clone(),
-    }
-}
-
-pub fn ClientConfig.ollama(base_url: str, model: str) -> ClientConfig {
-    let url = if base_url.trim().is_empty() {
-        ProviderKind.default_base_url(.Ollama)
-    } else {
-        base_url.trim().clone()
-    }
-    ClientConfig {
-        provider: .Ollama,
-        base_url: url,
-        api_key: "",
-        model: model.clone(),
-    }
-}
-
-pub fn ClientConfig.compat(base_url: str, api_key: str, model: str) -> ClientConfig {
-    ClientConfig {
-        provider: .Compat,
-        base_url: base_url.trim().clone(),
-        api_key: api_key.clone(),
-        model: model.clone(),
-    }
-}
-
-pub fn ClientConfig.effective_base_url(cfg: ClientConfig) -> str {
-    let raw = if cfg.base_url.trim().is_empty() {
-        ProviderKind.default_base_url(cfg.provider)
-    } else {
-        cfg.base_url.trim().clone()
-    }
-    let trimmed = raw
-    while trimmed.ends_with("/") {
-        trimmed = trimmed[0..trimmed.len() - 1].clone()
-    }
-    trimmed
-}
-
-/// Request payload for `generate_text`, `stream_text`, and `generate_object`.
+/// Request payload for `generate_text`, `stream_text`, `generate_object`, and `run_tools`.
 @derive(Eq, Show)
 pub struct GenerateRequest {
     pub system: str = "",
     pub messages: Vec<Message> = [],
     pub temperature: Option<f64> = .None,
     pub max_tokens: Option<u64> = .None,
+    pub stop_sequences: Vec<str> = [],
     pub json_mode: bool = false,
+    pub response_schema: Option<ResponseSchema> = .None,
     pub reasoning_effort: str = "",
+    pub prompt_caching: bool = false,
     pub tools: Vec<ToolDef> = [],
+    pub tool_choice: Option<ToolChoice> = .None,
+    pub repair_prompt: str = "",
     pub model_override: str = "",
 }
 
-pub fn GenerateRequest.user(prompt: str) -> GenerateRequest {
+pub fn GenerateRequest.prompt(prompt: str) -> GenerateRequest {
     GenerateRequest {
         messages: [Message.user(prompt)],
     }
 }
 
+pub fn GenerateRequest.user(prompt: str) -> GenerateRequest {
+    GenerateRequest.prompt(prompt)
+}
+
+pub fn GenerateRequest.from_messages(move messages: Vec<Message>) -> GenerateRequest {
+    GenerateRequest {
+        messages: move messages,
+    }
+}
+
 pub fn GenerateRequest.with_system(move r: GenerateRequest, system: str) -> GenerateRequest {
     r.system = system.clone()
+    move r
+}
+
+pub fn GenerateRequest.with_messages(move r: GenerateRequest, move messages: Vec<Message>) -> GenerateRequest {
+    r.messages = move messages
+    move r
+}
+
+pub fn GenerateRequest.with_message(move r: GenerateRequest, move message: Message) -> GenerateRequest {
+    r.messages.push(move message)
     move r
 }
 
@@ -274,8 +602,25 @@ pub fn GenerateRequest.with_max_tokens(move r: GenerateRequest, max_tokens: u64)
     move r
 }
 
+pub fn GenerateRequest.with_stop_sequences(move r: GenerateRequest, move stops: Vec<str>) -> GenerateRequest {
+    r.stop_sequences = move stops
+    move r
+}
+
 pub fn GenerateRequest.with_json_mode(move r: GenerateRequest, enabled: bool) -> GenerateRequest {
     r.json_mode = enabled
+    move r
+}
+
+pub fn GenerateRequest.with_response_schema(move r: GenerateRequest, move schema: ResponseSchema) -> GenerateRequest {
+    r.response_schema = .Some(move schema)
+    r.json_mode = true
+    move r
+}
+
+pub fn GenerateRequest.with_schema<T: std.JsonSchema>(move r: GenerateRequest, name: str) -> GenerateRequest {
+    r.response_schema = .Some(ResponseSchema.of<T>(name))
+    r.json_mode = true
     move r
 }
 
@@ -284,26 +629,114 @@ pub fn GenerateRequest.with_reasoning_effort(move r: GenerateRequest, effort: st
     move r
 }
 
+pub fn GenerateRequest.with_prompt_caching(move r: GenerateRequest, enabled: bool) -> GenerateRequest {
+    r.prompt_caching = enabled
+    move r
+}
+
 pub fn GenerateRequest.with_tools(move r: GenerateRequest, move tools: Vec<ToolDef>) -> GenerateRequest {
     r.tools = move tools
     move r
 }
 
-/// Normalized response from a non-streaming generation call.
+pub fn GenerateRequest.with_tool(move r: GenerateRequest, move tool: ToolDef) -> GenerateRequest {
+    r.tools.push(move tool)
+    move r
+}
+
+pub fn GenerateRequest.with_tool_choice(move r: GenerateRequest, move choice: ToolChoice) -> GenerateRequest {
+    r.tool_choice = .Some(move choice)
+    move r
+}
+
+pub fn GenerateRequest.with_repair_prompt(move r: GenerateRequest, prompt: str) -> GenerateRequest {
+    r.repair_prompt = prompt.clone()
+    move r
+}
+
+pub fn GenerateRequest.with_model_override(move r: GenerateRequest, model: str) -> GenerateRequest {
+    r.model_override = model.trim().clone()
+    move r
+}
+
+/// Token usage reported by a provider.
+@derive(Eq, Show, Copy)
+pub struct Usage {
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub total_tokens: u64 = 0,
+    pub reasoning_tokens: u64 = 0,
+    pub cache_read_tokens: u64 = 0,
+    pub cache_write_tokens: u64 = 0,
+}
+
+pub fn Usage.add(a: Usage, b: Usage) -> Usage {
+    Usage {
+        input_tokens: a.input_tokens + b.input_tokens,
+        output_tokens: a.output_tokens + b.output_tokens,
+        total_tokens: a.total_tokens + b.total_tokens,
+        reasoning_tokens: a.reasoning_tokens + b.reasoning_tokens,
+        cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens,
+        cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens,
+    }
+}
+
+/// Normalized completion termination reason.
+@derive(Eq, Show, Copy)
+pub enum FinishReason {
+    Stop,
+    Length,
+    ToolCalls,
+    ContentFilter,
+    Paused,
+    Unknown,
+}
+
+pub fn FinishReason.from_str(s: str) -> FinishReason {
+    match lower_ascii(s.trim()) {
+        "stop" | "end_turn" | "stop_sequence" => .Stop
+        "length" | "max_tokens" => .Length
+        "tool_calls" | "tool_use" | "function_call" => .ToolCalls
+        "content_filter" | "safety" | "recitation" => .ContentFilter
+        "paused" => .Paused
+        _ => .Unknown
+    }
+}
+
+/// Normalized response from a generation call or accumulated stream.
 @derive(Eq, Show)
 pub struct GenerateResponse {
     pub text: str = "",
     pub reasoning: str = "",
     pub tool_calls: Vec<ToolCall> = [],
+    pub response_messages: Vec<Message> = [],
+    pub paused_reason: str = "",
     pub usage: Usage = Usage {},
     pub finish_reason: FinishReason = .Unknown,
     pub model: str = "",
     pub provider: str = "",
+    pub used_fallback: bool = false,
     pub attempts: u64 = 1,
+    pub steps: u64 = 1,
     pub raw_body: str = "",
 }
 
-/// Streaming event emitted during `stream_text`.
+/// Build the assistant `Message` representing a generation response for multi-turn replay.
+pub fn build_assistant_message(reasoning: str, text: str, tool_calls: Vec<ToolCall>) -> Message {
+    let parts: Vec<ContentPart> = []
+    if !reasoning.is_empty() {
+        parts.push(.Reasoning { text: reasoning.clone(), signature: "" })
+    }
+    if !text.is_empty() {
+        parts.push(.Text(text.clone()))
+    }
+    for i in 0..tool_calls.len() {
+        parts.push(.ToolCall(tool_calls[i].clone()))
+    }
+    Message { role: .Assistant, parts }
+}
+
+/// Streaming event emitted during `stream_text` / `Ai.next_event`.
 @derive(Eq, Show)
 pub enum StreamEvent {
     TextDelta(str),
@@ -318,8 +751,14 @@ pub enum StreamEvent {
 @derive(Eq, Show)
 pub enum AiError {
     MissingConfig { message: str },
-    Http { status: u16, message: str, retryable: bool, retry_after_ms: Option<u64> },
-    Transport { message: str, retryable: bool },
+    InvalidRequest { message: str },
+    Unsupported { provider: str, model: str, capability: str },
+    ContextOverflow { message: str, raw: str },
+    GenerationBlocked { reason: FinishReason, raw: str },
+    MaxStepsExceeded { steps: u64 },
+    Http { status: u16, provider: str, message: str, retryable: bool, retry_after_ms: Option<u64> },
+    Transport { kind: str, message: str, retryable: bool },
+    StreamProtocol { message: str },
     InvalidResponse { message: str, raw: str },
     DecodeFailed { message: str, raw: str },
 }
@@ -327,8 +766,14 @@ pub enum AiError {
 pub fn AiError.message(err: AiError) -> str {
     match err {
         .MissingConfig { message } => message.clone()
+        .InvalidRequest { message } => message.clone()
+        .Unsupported { provider, model, capability } => "unsupported capability '$capability' for $provider/$model"
+        .ContextOverflow { message, .. } => message.clone()
+        .GenerationBlocked { reason, .. } => "generation blocked: $reason"
+        .MaxStepsExceeded { steps } => "tool loop exceeded max_steps ($steps)"
         .Http { message, .. } => message.clone()
         .Transport { message, .. } => message.clone()
+        .StreamProtocol { message } => message.clone()
         .InvalidResponse { message, .. } => message.clone()
         .DecodeFailed { message, .. } => message.clone()
     }
@@ -342,6 +787,22 @@ pub fn AiError.is_retryable(err: AiError) -> bool {
     }
 }
 
+/// True when `Ai.Fallback` should attempt the configured backup model.
+pub fn AiError.is_fallback_eligible(err: AiError) -> bool {
+    match err {
+        .Http { status, retryable, .. } => retryable || status == 429 || status >= 500
+        .Transport { .. } | .StreamProtocol { .. } => true
+        .MissingConfig { .. }
+        | .InvalidRequest { .. }
+        | .Unsupported { .. }
+        | .ContextOverflow { .. }
+        | .GenerationBlocked { .. }
+        | .MaxStepsExceeded { .. }
+        | .InvalidResponse { .. }
+        | .DecodeFailed { .. } => false
+    }
+}
+
 /// Semantic decision protocol supported by `decide`.
 @derive(Eq, Show, Copy)
 pub enum DecisionProtocol {
@@ -352,14 +813,15 @@ pub enum DecisionProtocol {
     SimpleJev,
 }
 
-pub fn DecisionProtocol.from_str(s: str) -> DecisionProtocol {
+/// Parse a decision protocol strictly, failing fast on unknown values.
+pub fn DecisionProtocol.parse(s: str) -> DecisionProtocol fails { AiError } {
     match lower_ascii(s.trim()) {
         "gemini-decisions" | "gemini" => .GeminiDecisions
         "openai-json" => .OpenAIJson
         "systemone" => .SystemOne
         "openai-decisions" => .OpenAIDecisions
         "simple-jev" => .SimpleJev
-        _ => .GeminiDecisions
+        _ => fail AiError.MissingConfig { message: "unknown decision protocol: ${s.trim()}" }
     }
 }
 
@@ -392,6 +854,8 @@ pub struct DecisionConfig {
     pub max_retries: u64 = 1,
     pub max_retry_ms: u64 = 1_200,
     pub reasoning_effort: str = "",
+    pub instructions_override: str = "",
+    pub system_override: str = "",
 }
 
 /// Normalized decision triage output.

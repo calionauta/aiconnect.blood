@@ -2,7 +2,20 @@ namespace aiconnect.retry
 
 /// Return true if an HTTP status code is considered transiently retryable.
 pub fn is_retryable_status(status: u16) -> bool {
-    status == 429 || status == 502 || status == 503 || status == 504
+    status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+}
+
+/// Return true if an error message indicates prompt/context window overflow (never retryable).
+pub fn is_context_overflow(msg: str) -> bool {
+    let lower = aiconnect.lower_ascii(msg)
+    lower.contains("context length")
+        || lower.contains("maximum context")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("too many tokens")
+        || lower.contains("prompt is too long")
+        || lower.contains("exceeds the maximum number of tokens")
+        || lower.contains("token limit")
+        || lower.contains("context window")
 }
 
 /// Return true if an error message hints at transient upstream capacity/overload.
@@ -17,16 +30,29 @@ pub fn is_capacity_message(msg: str) -> bool {
         || lower.contains("try again")
 }
 
-/// Parse an integer `Retry-After` header value in seconds, clamped to `max_ms`.
-pub fn parse_retry_after_ms(header_val: Option<str>, max_ms: u64) -> Option<u64> {
-    let .Some(raw) = header_val else { return .None }
+/// Parse `retry-after-ms` (OpenAI) or integer `retry-after` seconds, clamped to `max_ms`.
+pub fn parse_retry_after_ms(
+    retry_after_ms_hdr: Option<str>,
+    retry_after_hdr: Option<str>,
+    max_ms: u64,
+) -> Option<u64> {
+    if retry_after_ms_hdr is .Some(raw_ms) {
+        let trimmed = raw_ms.trim()
+        if !trimmed.is_empty() {
+            let parsed_ms: Option<u64> = try std.num.parse_u64(trimmed)
+            if parsed_ms is .Some(ms) {
+                return .Some(std.num.min<u64>(ms, max_ms))
+            }
+        }
+    }
+    let .Some(raw) = retry_after_hdr else { return .None }
     let trimmed = raw.trim()
     if trimmed.is_empty() { return .None }
     let secs: Option<u64> = try std.num.parse_u64(trimmed)
     match secs {
         .Some(s) => {
             let ms = if s > 60 { 60_000 } else { s * 1000 }
-            .Some(std.num.min(ms, max_ms))
+            .Some(std.num.min<u64>(ms, max_ms))
         }
         .None => .None
     }
@@ -35,9 +61,16 @@ pub fn parse_retry_after_ms(header_val: Option<str>, max_ms: u64) -> Option<u64>
 /// Compute bounded exponential backoff delay for retry attempt `attempt` (0-indexed).
 pub fn backoff_ms(attempt: u64, base_ms: u64, max_ms: u64, retry_after_ms: Option<u64>) -> u64 {
     if retry_after_ms is .Some(ra) {
-        return std.num.min(ra, max_ms)
+        return std.num.min<u64>(ra, max_ms)
     }
-    let shift = std.num.min(attempt, 6u64)
+    let shift = std.num.min<u64>(attempt, 6u64)
     let mult = 1u64 << shift
-    std.num.min(base_ms * mult, max_ms)
+    std.num.min<u64>(base_ms * mult, max_ms)
+}
+
+/// Sleep for `delay_ms` using `std.sys.Clock` (instant under `Clock.Fixed` / `Clock.Test`).
+pub fn sleep_backoff(delay_ms: u64) needs { std.sys.Clock } {
+    if delay_ms > 0u64 {
+        std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+    }
 }

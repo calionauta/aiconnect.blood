@@ -1,47 +1,329 @@
 # aiconnect.blood
 
-A GoAI-inspired multi-provider AI SDK written in **Blood** (`anomalyco/blood` v0.0.24), built over Blood's first-party `pkg/http` and `std.json`.
+> A lean, multi-provider AI SDK for **Blood** — built strictly on `pkg/http` and the Blood standard library, with **Convention over Configuration**, **Fail Fast**, real incremental streaming, compile-time JSON Schema output, and composable `service`/`layer` middleware.
 
-## Providers
+`Version: v0.2.0` · `Blood: 0.0.24` · `Deps: http only (zero extra grants)` · `Tests: 100% offline` · `License: MIT`
 
-| Provider | Enum | Wire format | Default env var |
-| --- | --- | --- | --- |
-| OpenAI | `ProviderKind.OpenAI` | `/v1/chat/completions` (SSE) | `OPENAI_API_KEY` |
-| Anthropic | `ProviderKind.Anthropic` | `/v1/messages` (SSE) | `ANTHROPIC_API_KEY` |
-| Google Gemini | `ProviderKind.Google` | `generateContent` / `streamGenerateContent?alt=sse` | `GEMINI_API_KEY` |
-| OpenRouter | `ProviderKind.OpenRouter` | OpenAI-compatible `/api/v1/chat/completions` | `OPENROUTER_API_KEY` |
-| Ollama | `ProviderKind.Ollama` | Native `/api/chat` (NDJSON) | `OLLAMA_HOST` |
-| Compat / Gateway | `ProviderKind.Compat` | Generic OpenAI-compatible (e.g. `new-api`, vLLM, llama.cpp, LM Studio) | `COMPAT_API_KEY` |
+---
 
-## Features
+## Table of Contents
 
-- **`generate_text`** — unified chat completion across all 6 providers with system prompts, temperature, max tokens, tools, reasoning effort, and retry/backoff.
-- **`stream_text`** — SSE and NDJSON streaming parsed into typed `StreamEvent` deltas (`TextDelta`, `ReasoningDelta`, `ToolCallDelta`, `Usage`, `Done`, `Error`).
-- **`generate_object<T: std.Json>`** — structured JSON output with markdown code-fence stripping, balanced object extraction, and automatic 1-shot repair retry.
-- **`decide`** — multi-protocol semantic decision triage (`gemini-decisions`, `openai-json`, `systemone`, `openai-decisions`, `simple-jev`) returning normalized probabilities in `[0.0, 1.0]`, 6 s fail-fast timeout, bounded single retry (`<= 1.2 s`), and fallback provider support.
-- **Retry / Backoff** — classifies `429`, `502`, `503`, `504`, and capacity error messages with bounded `Retry-After` parsing and exponential backoff.
-- **Offline Testing** — all calls use Blood's `http.Client` service, so every test runs cleanly against `http.Client.Stub` without network access.
+- [At a Glance](#at-a-glance)
+- [Install](#install)
+- [Quick Start](#quick-start)
+- [API & Effect Contract](#api--effect-contract)
+- [Architecture](#architecture)
+- [Providers & Environment Conventions](#providers--environment-conventions)
+- [Usage Recipes](#usage-recipes)
+  - [1. Model Configuration (Env vs Explicit)](#1-model-configuration-env-vs-explicit)
+  - [2. Text, Multi-Turn, Media & Prompt Caching](#2-text-multi-turn-media--prompt-caching)
+  - [3. Real Incremental Streaming & Cancellation](#3-real-incremental-streaming--cancellation)
+  - [4. Structured Output with Compile-Time JSON Schema](#4-structured-output-with-compile-time-json-schema)
+  - [5. Typed Tools, Auto Loop & Human-in-the-Loop Pause](#5-typed-tools-auto-loop--human-in-the-loop-pause)
+  - [6. Composable Middleware (`Ai.Fallback`, `Ai.Log`)](#6-composable-middleware-aifallback-ailog)
+  - [7. Semantic Decision Triage (`decide`)](#7-semantic-decision-triage-decide)
+- [Fail-Fast & Error Handling](#fail-fast--error-handling)
+- [Offline Testing](#offline-testing)
+- [Migrating from v0.1 to v0.2](#migrating-from-v01-to-v02)
+- [Development & Verification](#development--verification)
 
-## Usage
+---
+
+## At a Glance
+
+`aiconnect` borrows the sharpest DX ideas from [`zendev-sh/goai`](https://github.com/zendev-sh/goai) and [`genkit-ai/genkit`](https://github.com/genkit-ai/genkit) without pulling in framework bloat.
+
+| Included | Deliberately Excluded (Non-Goals) |
+| --- | --- |
+| 6 provider families (OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, Compat) | Global registries, `Init()`, or dynamic plugin loaders |
+| Real streaming (`http.Client.open` + `http.SseParser` + `std.json.Framer`) | Dev UIs, HTTP flow servers, or reflection servers |
+| Compile-time JSON Schema via `@derive(std.JsonSchema)` + 1-shot diagnostic repair | Vector DBs, retrievers, evaluators, or workflow engines *(use `dag.blood`)* |
+| Auto tool loop (`run_tools`) with `ToolOutcome.Pause` interrupts & orphan repair | Image/video/voice synthesis or embedded MCP clients |
+| Composable Blood `shareable service Ai` (`Live`, `Fallback`, `Log`, `Stub`) | Partial JSON object streaming or 10 separate lifecycle hook arrays |
+| Multi-protocol semantic triage (`decide`) with bounded backoff & fallback | External runtime dependencies beyond Blood's `pkg/http` |
+
+---
+
+## Install
+
+Add `aiconnect` to your `package.blood`. **No additional `Grant` entries are needed** beyond what `pkg/http` already uses.
 
 ```blood
 Dep {
     name: "aiconnect"
-    source: .Git { url: "https://github.com/calionauta/aiconnect.blood.git", tag: "v0.1.0" }
+    source: .Git { url: "https://github.com/calionauta/aiconnect.blood.git", tag: "v0.2.0" }
 }
 ```
 
+---
+
+## Quick Start
+
+Set a provider key (e.g. `export OPENAI_API_KEY="sk-..."` or `GEMINI_API_KEY="..."`), then:
+
 ```blood
-let cfg = aiconnect.ClientConfig.openai(api_key, "gpt-4o-mini")
-let req = aiconnect.GenerateRequest.user("Hello from Blood!")
-    .with_system("Respond concisely.")
-let resp = aiconnect.generate_text(cfg, req)?
+provide {
+    http.Client.Live,
+    aiconnect.Ai.Live,
+} {
+    let model = aiconnect.Model.from_env("openai/gpt-4o-mini")?
+    let resp = aiconnect.generate_text(
+        model,
+        aiconnect.GenerateRequest.prompt("Explain Blood linear types in one sentence.")
+            .with_system("Be concise."),
+    )?
+    // resp.text, resp.usage, resp.finish_reason, resp.response_messages
+}
 ```
 
-## Check & test
+---
+
+## API & Effect Contract
+
+Quick reference for humans and coding agents:
+
+| Entry point | Signature summary | `needs` | `fails` |
+| --- | --- | --- | --- |
+| `ProviderKind.parse(s)` | Strict parse (no silent fallback) | — | `{ AiError }` |
+| `DecisionProtocol.parse(s)` | Strict parse (no silent fallback) | — | `{ AiError }` |
+| `Model.from_env("provider/model")` | Env-backed, splits on **first** `'/'` | `{ std.sys.Env }` | `{ AiError }` |
+| `Model.openai/anthropic/google/openrouter/ollama/compat(id)` | Env-backed shorthand | `{ std.sys.Env }` | `{ AiError }` |
+| `Model.new(provider, id)...build()` | Explicit builder, no env access | — | `{ AiError }` |
+| `generate_text(model, req)` | Non-streaming generation | `{ aiconnect.Ai }` | `{ AiError }` |
+| `stream_text(model, req, on_event)` | Incremental cancelable stream → `GenerateResponse` | `{ aiconnect.Ai }` | `{ AiError }` |
+| `generate_object<T: std.Json + std.JsonSchema>(model, req)` | Native schema + 1-shot diagnostic repair | `{ aiconnect.Ai }` | `{ AiError }` |
+| `run_tools(model, req, max_steps, on_tool)` | Multi-step loop with `ToolOutcome.Pause` | `{ aiconnect.Ai }` | `{ AiError }` |
+| `decide(primary, fallback, state_json, questions)` | 5-protocol semantic triage | `{ http.Client, std.sys.Clock }` | `{ AiError }` |
+| `normalize_tool_messages(msgs)` | Orphan tool-call repair & turn merging | — | — |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TB
+    App["App / Caller"]
+    SDK["Public SDK\nModel · GenerateRequest · generate_text · stream_text · generate_object · run_tools · decide"]
+    Pre["Pre-Flight Fail-Fast\nvalidate_model · validate_request · effective_capabilities · normalize_tool_messages"]
+    Svc["shareable service aiconnect.Ai\n(pull-based linear StreamHandle)"]
+    Layers["Composable Layers\nAi.Live · Ai.Fallback · Ai.Log · Ai.Stub"]
+    Codecs["Wire Codecs (std.json.Writer & Value)\nopenai · anthropic · google · ollama · decision"]
+    Net["Transport & Retry\nhttp.Client.open · http.SseParser · std.json.Framer · std.sys.Clock.sleep"]
+
+    App --> SDK --> Pre --> Svc --> Layers --> Codecs --> Net
+```
+
+---
+
+## Providers & Environment Conventions
+
+| Provider | Enum | Wire format | API key env var(s) | Base URL env var | Notes |
+| --- | --- | --- | --- | --- | --- |
+| OpenAI | `.OpenAI` | `/v1/chat/completions` (SSE) | `OPENAI_API_KEY` | `OPENAI_BASE_URL` | Auto-sets `max_completion_tokens` & disables `temperature` for `o1`/`o3`/`o4`/`gpt-5`; sends `stream_options.include_usage` |
+| Anthropic | `.Anthropic` | `/v1/messages` (SSE) | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` | Preserves `thinking.signature` for replay; supports `prompt_caching` (`cache_control`); schema via forced tool |
+| Google Gemini | `.Google` | `generateContent` / `streamGenerateContent?alt=sse` | `GEMINI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY` | `GEMINI_BASE_URL`, `GOOGLE_GENERATIVE_AI_BASE_URL` | Strips unsupported keywords from `responseSchema`; separates `thought: true` parts; `ImageBase64` only |
+| OpenRouter | `.OpenRouter` | OpenAI-compatible `/api/v1/chat/completions` | `OPENROUTER_API_KEY` | `OPENROUTER_BASE_URL` | `Model.from_env("openrouter/openai/gpt-4o-mini")` preserves nested `'/'` in model ID |
+| Ollama | `.Ollama` | Native `/api/chat` (NDJSON) | *(none required)* | `OLLAMA_HOST` | Defaults to `http://127.0.0.1:11434`; native JSON Schema in `format`; `ImageBase64` only |
+| Compat / Gateway | `.Compat` | Generic OpenAI-compatible | `COMPAT_API_KEY` *(optional)* | `COMPAT_BASE_URL` *(required)* | For vLLM, llama.cpp, LM Studio, `new-api` |
+
+---
+
+## Usage Recipes
+
+### 1. Model Configuration (Env vs Explicit)
+
+```blood
+// Convention over Configuration (reads env vars, fails fast if key/URL is missing)
+let gem = aiconnect.Model.from_env("google/gemini-2.5-flash")?
+let router = aiconnect.Model.from_env("openrouter/openai/gpt-4o-mini")?
+let local = aiconnect.Model.ollama("qwen3:8b")?
+
+// Explicit builder (no std.sys.Env required; ideal for injected configs and tests)
+let explicit = aiconnect.Model.new(.Compat, "qwen2.5-coder")
+    .with_base_url("http://127.0.0.1:8080/v1")
+    .with_timeout_ms(30_000)
+    .with_max_retries(2)
+    .with_header("X-App", "my-service")
+    .build()?
+```
+
+> `model_override` on a `GenerateRequest` automatically recomputes `ModelCapabilities` for that target model during validation and encoding (e.g., overriding `gpt-4o-mini` → `o3-mini`).
+
+### 2. Text, Multi-Turn, Media & Prompt Caching
+
+```blood
+let req = aiconnect.GenerateRequest.from_messages([
+    aiconnect.Message.user_parts([
+        .Text("Summarize this diagram."),
+        .ImageBase64 { media_type: "image/png", data: base64_png },
+    ]),
+])
+    .with_system("Long stable system prompt...")
+    .with_prompt_caching(true) // supported on Anthropic; fails fast elsewhere
+
+let resp = aiconnect.generate_text(anthropic_model, req)?
+// resp.usage exposes input_tokens, output_tokens, total_tokens,
+// reasoning_tokens, cache_read_tokens, and cache_write_tokens.
+```
+
+### 3. Real Incremental Streaming & Cancellation
+
+`stream_text` reads chunks directly from `http.Client.open` (never buffering the whole response), flushes trailing SSE frames on EOF, handles sparse tool-call block indices cleanly, and closes the `BodyHandle` on every exit path.
+
+```blood
+let resp = aiconnect.stream_text(model, req, |ev| {
+    match ev {
+        .TextDelta(chunk) => {
+            emit(chunk)
+            true // return false to cancel immediately and close the HTTP stream
+        }
+        .ReasoningDelta(_) | .ToolCallDelta { .. } | .UsageUpdate(_) | .Done(_) => true
+        .Error(_) => false
+    }
+})?
+```
+
+### 4. Structured Output with Compile-Time JSON Schema
+
+Derive `std.JsonSchema` alongside `std.Json` — **zero reflection**, checked at compile time:
+
+```blood
+@derive(std.Json, std.JsonSchema, Eq, Show)
+@std.Json(deny_unknown_fields)
+struct NarrativeCard {
+    /// Short card title.
+    title: str,
+    /// Open reflective question.
+    question: str,
+}
+
+let (card, resp) = aiconnect.generate_object<NarrativeCard>(
+    model,
+    aiconnect.GenerateRequest.prompt("Create one reflective card."),
+)?
+```
+
+- Sends native schemas to **OpenAI** (`json_schema`, sets `strict: true` only when all fields are required and `additionalProperties: false`), **Anthropic** (forced tool unwrapping), **Google Gemini** (`responseSchema`), and **Ollama** (`format`).
+- Fails fast with `AiError.GenerationBlocked` on `ContentFilter` or `Length` (zero wasted repair call).
+- Strips markdown code fences and runs a 1-shot diagnostic repair retry embedding the exact `std.json.Bad` error (or your custom `.with_repair_prompt(...)`).
+
+### 5. Typed Tools, Auto Loop & Human-in-the-Loop Pause
+
+```blood
+@derive(std.Json, std.JsonSchema)
+struct LookupArgs {
+    query: str,
+}
+
+let req = aiconnect.GenerateRequest.prompt("Find notes about pacing.")
+    .with_tool(aiconnect.ToolDef.of<LookupArgs>("lookup", "Search notes"))
+
+let resp = aiconnect.run_tools(model, req, 4, |call| {
+    match call.name {
+        "lookup" => .Output(run_search(call.arguments_json))
+        "delete_note" => .Pause { reason: "requires user approval" }
+        _ => .Error("unknown tool: ${call.name}")
+    }
+})?
+// When paused: resp.finish_reason == .Paused, resp.paused_reason, resp.tool_calls, resp.response_messages
+```
+
+### 6. Composable Middleware (`Ai.Fallback`, `Ai.Log`)
+
+Stack layers left-to-right in a single flat `provide { ... }` block (just like `http.Client`):
+
+```blood
+provide {
+    http.Client.Live,
+    std.sys.Clock.Live,
+    aiconnect.Ai.Live,
+    aiconnect.Ai.Fallback(backup_model), // sets resp.used_fallback = true (unary and stream)
+    aiconnect.Ai.Log,                    // emits structured std.Log events with duration_ms & tokens
+} {
+    let resp = aiconnect.generate_text(primary_model, req)?
+}
+```
+
+### 7. Semantic Decision Triage (`decide`)
+
+Fast yes/no probability triage across 5 protocols (`GeminiDecisions`, `OpenAIJson`, `SystemOne`, `OpenAIDecisions`, `SimpleJev`), returning probabilities clamped to `[0.0, 1.0]`:
+
+```blood
+let qs = [
+    aiconnect.DecisionQuestion { key: "direct_risk", text: "Is there direct risk?" },
+    aiconnect.DecisionQuestion { key: "divert", text: "Suggest diversion?" },
+]
+let res = aiconnect.decide(primary_cfg, .Some(fallback_cfg), state_json, qs)?
+let risk = res.prob("direct_risk")
+```
+
+For `OpenAIJson`, default prompts are in English; override them via `DecisionConfig.instructions_override` and `DecisionConfig.system_override`.
+
+---
+
+## Fail-Fast & Error Handling
+
+| `AiError` variant | When raised | Retried? | Triggers `Ai.Fallback`? |
+| --- | --- | --- | --- |
+| `MissingConfig` | Unknown provider/protocol, missing API key, empty model, missing `Compat` `base_url` | No | No |
+| `InvalidRequest` | Empty messages, invalid `temperature`/`max_tokens`, malformed tool/schema JSON, `tool_choice` without tools, Anthropic `temperature` + `reasoning_effort` | No | No |
+| `Unsupported` | Capability disabled for model/provider (`temperature`, `tools`, `structured_output`, `vision`, `image_url`, `streaming`, `prompt_caching`) | No | No |
+| `ContextOverflow` | Provider reports context limit exceeded (HTTP body or inline SSE error) | No | No |
+| `GenerationBlocked` | `generate_object` terminated by `ContentFilter` or `Length` | No | No |
+| `MaxStepsExceeded` | `run_tools` hit `max_steps` while still requesting tool calls | No | No |
+| `Http` | Non-2xx response (`408`, `429`, `500`, `502`, `503`, `504` or capacity 5xx are retryable; honors `retry-after-ms` & `retry-after`) | If retryable | If retryable / `429` / `5xx` |
+| `Transport` | `connect`, `dns`, `timeout`, `transport` (retryable) or `tls`, `cancelled`, `body_read`, `utf8` | If retryable | Yes |
+| `StreamProtocol` | Malformed SSE/NDJSON frame or inline stream error | No | Yes |
+| `InvalidResponse` | Missing/empty choices/candidates or invalid JSON envelope | No | No |
+| `DecodeFailed` | `generate_object<T>` still failed `std.json.decode<T>` after 1-shot repair | No | No |
+
+---
+
+## Offline Testing
+
+### High-level app tests (`Ai.Stub`)
+
+No `http.Client`, no `std.sys.Clock`, no hand-crafted JSON or SSE frames:
+
+```blood
+provide {
+    aiconnect.Ai.Stub([
+        .Text("Calm listening."),
+    ])
+} {
+    let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-test").build()?
+    let resp = aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("Hi"))?
+    assert resp.text == "Calm listening."
+    assert aiconnect.AiStubCtrl.call_count() == 1
+}
+```
+
+### Transport, streaming & retry tests
+
+Use `http.Client.Stub` (with `set_chunk_size(...)` and `StubReply.BodyErr`), `std.sys.Clock.Test` (verifies real backoff sleep instantaneously), and `std.sys.Env.Fixed` (mocks env vars offline).
+
+---
+
+## Migrating from v0.1 to v0.2
+
+- **`package.blood` grants**: **unchanged** — zero new dependencies.
+- **`ClientConfig.*` → `Model.*`**: use `Model.from_env("provider/model")?`, `Model.openai(...)`, or `Model.new(provider, id).with_api_key(...).build()?`.
+- **Strict parsing**: `ProviderKind.from_str` → `ProviderKind.parse`; `DecisionProtocol.from_str` → `DecisionProtocol.parse` (both fail `AiError.MissingConfig` on invalid inputs).
+- **`provide` wiring**: add `aiconnect.Ai.Live` (or `aiconnect.Ai.Stub`) and `std.sys.Clock.Fixed`/`Clock.Test` in tests.
+- **`stream_text`**: changed from returning `Vec<StreamEvent>` (buffered) to `stream_text(model, req, on_event) -> GenerateResponse` (real streaming + cancelation).
+- **`generate_object<T>`**: add `std.JsonSchema` to `@derive(...)` on `T`; `repair_prompt` moved from positional arg to `GenerateRequest.with_repair_prompt(...)`.
+- **`Message`**: `content: str` replaced by `parts: Vec<ContentPart>` (`Message.user/assistant/tool` stay ergonomic; read concatenated text with `Message.text(m)`).
+- **`AiError`**: new variants (`InvalidRequest`, `Unsupported`, `ContextOverflow`, `GenerationBlocked`, `MaxStepsExceeded`, `StreamProtocol`); `Http` adds `provider`, `Transport` adds `kind`.
+- **`decide`**: English default prompts for `OpenAIJson`; use `instructions_override` / `system_override` for custom wording.
+
+---
+
+## Development & Verification
 
 ```sh
-blood check && blood test
+blood check
+blood test
+BLOOD_NO_VERDICT_CACHE=1 blood test
 ```
 
 ## License

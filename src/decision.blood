@@ -47,81 +47,111 @@ priv fn clamp_prob(p: f64) -> f64 {
     if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
 }
 
-/// Encode decision request body matching each protocol's exact wire schema.
+/// Fail-fast validation for decision requests.
+pub fn validate(
+    cfg: aiconnect.DecisionConfig,
+    questions: Vec<aiconnect.DecisionQuestion>,
+) -> () fails { aiconnect.AiError } {
+    if cfg.base_url.trim().is_empty() {
+        fail aiconnect.AiError.MissingConfig { message: "decision base_url is required" }
+    }
+    if cfg.timeout_ms == 0 {
+        fail aiconnect.AiError.InvalidRequest { message: "decision timeout_ms must be greater than 0" }
+    }
+    if questions.is_empty() {
+        fail aiconnect.AiError.InvalidRequest { message: "at least one decision question is required" }
+    }
+    for i in 0..questions.len() {
+        let q = questions[i]
+        if q.key.trim().is_empty() {
+            fail aiconnect.AiError.InvalidRequest { message: "decision question key must not be empty" }
+        }
+        if q.text.trim().is_empty() {
+            fail aiconnect.AiError.InvalidRequest { message: "decision question '${q.key}' text must not be empty" }
+        }
+    }
+}
+
+/// Encode decision request body matching each protocol's wire schema.
 pub fn encode_request(
     cfg: aiconnect.DecisionConfig,
     state_json: str,
     questions: Vec<aiconnect.DecisionQuestion>,
 ) -> str {
     let model = if cfg.model.trim().is_empty() { default_model(cfg.protocol) } else { cfg.model.trim().clone() }
-    let out = std.text.Builder.new()
     match cfg.protocol {
-        .GeminiDecisions => {
-            out.push_str("{\"model\":")
-            out.push_str(aiconnect.json.quote(model))
-            out.push_str(",\"input\":")
-            out.push_str(aiconnect.json.quote(state_json))
-            out.push_str(",\"questions\":{")
-            for i in 0..questions.len() {
-                if i > 0 { out.push_byte(',') }
-                let q = questions[i]
-                out.push_str(aiconnect.json.quote(q.key))
-                out.push_str(":{\"type\":\"noul\",\"instructions\":")
-                out.push_str(aiconnect.json.quote(q.text))
-                out.push_byte('}')
-            }
-            out.push_str("}}")
-        }
-        .OpenAIDecisions => {
-            out.push_str("{\"model\":")
-            out.push_str(aiconnect.json.quote(model))
-            out.push_str(",\"input\":")
-            out.push_str(aiconnect.json.quote(state_json))
-            out.push_str(",\"questions\":{")
-            for i in 0..questions.len() {
-                if i > 0 { out.push_byte(',') }
-                let q = questions[i]
-                out.push_str(aiconnect.json.quote(q.key))
-                out.push_str(":{\"type\":\"boolean\",\"instructions\":")
-                out.push_str(aiconnect.json.quote(q.text))
-                out.push_byte('}')
-            }
-            out.push_str("}}")
-        }
         .OpenAIJson => {
             let prompt = std.text.Builder.new()
-            prompt.push_str("Avalie cada pergunta abaixo sobre o estado fornecido. Responda SOMENTE JSON com probabilidades de 0.0 a 1.0.\nESTADO:\n")
+            let header = if cfg.instructions_override.trim().is_empty() {
+                "Evaluate each question below against the provided state. Respond ONLY with JSON probabilities in [0.0, 1.0]."
+            } else {
+                cfg.instructions_override.trim()
+            }
+            prompt.push_str(header)
+            prompt.push_str("\nSTATE:\n")
             prompt.push_str(state_json)
-            prompt.push_str("\nPERGUNTAS:\n")
+            prompt.push_str("\nQUESTIONS:\n")
             for i in 0..questions.len() {
                 let q = questions[i]
                 prompt.push_str("- ${q.key}: ${q.text}\n")
             }
-            let req = aiconnect.GenerateRequest.user(prompt.finish())
-                .with_system("Retorne apenas um objeto JSON {\"answers\":{\"<key>\":<float 0..1>}}.")
+            let sys = if cfg.system_override.trim().is_empty() {
+                "Return only a JSON object {\"answers\":{\"<key>\":<float 0..1>}}."
+            } else {
+                cfg.system_override.trim()
+            }
+            let caps = aiconnect.ModelCapabilities.for_model(.OpenAI, model)
+            let req = aiconnect.GenerateRequest.prompt(prompt.finish())
+                .with_system(sys)
                 .with_json_mode(true)
                 .with_temperature(0.0)
                 .with_reasoning_effort(cfg.reasoning_effort)
-            return aiconnect.openai.encode_request(model, req, false)
+            aiconnect.openai.encode_request(model, caps, req, false)
+        }
+        .GeminiDecisions | .OpenAIDecisions => {
+            let qtype = if cfg.protocol == .OpenAIDecisions { "boolean" } else { "noul" }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("model", model)
+            w.field_str("input", state_json)
+            w.key("questions")
+            w.begin_object()
+            for i in 0..questions.len() {
+                let q = questions[i]
+                w.key(q.key)
+                w.begin_object()
+                w.field_str("type", qtype)
+                w.field_str("instructions", q.text)
+                w.end_object()
+            }
+            w.end_object()
+            w.end_object()
+            w.finish()
         }
         .SystemOne | .SimpleJev => {
-            out.push_str("{\"model\":")
-            out.push_str(aiconnect.json.quote(model))
-            out.push_str(",\"state\":")
-            out.push_str(if state_json.trim().starts_with("{") { state_json } else { aiconnect.json.quote(state_json) })
-            out.push_str(",\"questions\":{")
-            for i in 0..questions.len() {
-                if i > 0 { out.push_byte(',') }
-                let q = questions[i]
-                out.push_str(aiconnect.json.quote(q.key))
-                out.push_str(":{\"type\":\"noul\",\"instructions\":")
-                out.push_str(aiconnect.json.quote(q.text))
-                out.push_byte('}')
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("model", model)
+            if state_json.trim().starts_with("{") {
+                aiconnect.json.write_raw_or_empty_obj(mut w, "state", state_json)
+            } else {
+                w.field_str("state", state_json)
             }
-            out.push_str("}}")
+            w.key("questions")
+            w.begin_object()
+            for i in 0..questions.len() {
+                let q = questions[i]
+                w.key(q.key)
+                w.begin_object()
+                w.field_str("type", "noul")
+                w.field_str("instructions", q.text)
+                w.end_object()
+            }
+            w.end_object()
+            w.end_object()
+            w.finish()
         }
     }
-    out.finish()
 }
 
 /// Normalize answers from any decision protocol into `Map<str, f64>` in `[0.0, 1.0]`.
@@ -137,44 +167,23 @@ pub fn decode_response(
     } else {
         raw_body.clone()
     }
-    let val = match aiconnect.json.parse(payload) {
+    let val = match try std.json.Value.parse(payload) {
         .Ok(v) => v
-        .Err(msg) => return .Err(.InvalidResponse { message: "invalid decision json: $msg", raw: raw_body.clone() })
+        .Err(bad) => return .Err(.InvalidResponse {
+            message: "invalid decision json at offset ${bad.at}",
+            raw: raw_body.clone(),
+        })
     }
-    let model = val.get("model").and_then({ move x => x.as_str() }) ?? fallback_model.clone()
-    let answers_opt = val.get("answers")
-    let source = match answers_opt {
-        .Some(a) => a
-        .None => val
-    }
-    let probs: Map<str, f64> = Map.new()
-    for i in 0..questions.len() {
-        let k = questions[i].key
-        if source.get(k) is .Some(item) {
-            let p_opt: Option<f64> = match item {
-                .Num(f) => .Some(f)
-                .Int(n) => .Some(n.to_f64())
-                .Bool(b) => .Some(if b { 1.0 } else { 0.0 })
-                .Obj(_) => {
-                    if item.get("noul").and_then({ move x => x.as_f64() }) is .Some(v) {
-                        .Some(v)
-                    } else if item.get("probability").and_then({ move x => x.as_f64() }) is .Some(v) {
-                        .Some(v)
-                    } else if item.get("answer").and_then({ move x => x.as_f64() }) is .Some(v) {
-                        .Some(v)
-                    } else {
-                        item.get("score").and_then({ move x => x.as_f64() })
-                    }
-                }
-                _ => .None
-            }
-            if p_opt is .Some(p) {
-                probs.insert(k.clone(), clamp_prob(p))
-            }
-        }
+    let model = aiconnect.json.get_str(val, "model") ?? fallback_model.clone()
+    let probs: Map<str, f64> = match val.get_view("answers") {
+        .Some(a) => read_probs_map(a, questions)
+        .None => read_probs_map(val, questions)
     }
     if probs.len() == 0 {
-        return .Err(.InvalidResponse { message: "decision response contained no matching probabilities", raw: raw_body.clone() })
+        return .Err(.InvalidResponse {
+            message: "decision response contained no matching probabilities",
+            raw: raw_body.clone(),
+        })
     }
     .Ok(aiconnect.DecisionResult {
         probabilities: probs,
@@ -183,4 +192,39 @@ pub fn decode_response(
         used_fallback: false,
         attempts: 1,
     })
+}
+
+priv fn read_probs_map(
+    source: std.json.Value,
+    questions: Vec<aiconnect.DecisionQuestion>,
+) -> Map<str, f64> {
+    let probs: Map<str, f64> = Map.new()
+    for i in 0..questions.len() {
+        let k = questions[i].key
+        if source.get_view(k) is .Some(item) {
+            if read_prob(item) is .Some(p) {
+                probs.insert(k.clone(), clamp_prob(p))
+            }
+        }
+    }
+    probs
+}
+
+priv fn read_prob(item: std.json.Value) -> Option<f64> {
+    match item {
+        .Number { .. } => item.as_f64()
+        .Bool { value } => .Some(if value { 1.0 } else { 0.0 })
+        .Object { .. } => {
+            if aiconnect.json.get_f64(item, "noul") is .Some(v) {
+                .Some(v)
+            } else if aiconnect.json.get_f64(item, "probability") is .Some(v) {
+                .Some(v)
+            } else if aiconnect.json.get_f64(item, "answer") is .Some(v) {
+                .Some(v)
+            } else {
+                aiconnect.json.get_f64(item, "score")
+            }
+        }
+        _ => .None
+    }
 }
