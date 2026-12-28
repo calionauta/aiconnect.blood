@@ -617,6 +617,11 @@ pub struct GenerateRequest {
     pub prompt_caching: bool = false,
     pub prompt_cache_key: str = "",
     pub prompt_caching_system_only: bool = false,
+    pub prompt_cache_ttl: str = "",
+    pub prompt_cache_retention: str = "",
+    pub cached_content: str = "",
+    pub schema_fallback: bool = false,
+    pub extra_headers: Vec<(str, str)> = [],
     pub tools: Vec<ToolDef> = [],
     pub tool_choice: Option<ToolChoice> = .None,
     pub repair_prompt: str = "",
@@ -706,6 +711,51 @@ pub fn GenerateRequest.with_prompt_caching_system_only(move r: GenerateRequest, 
     move r
 }
 
+pub fn GenerateRequest.with_prompt_cache_ttl(move r: GenerateRequest, ttl: str) -> GenerateRequest {
+    r.prompt_cache_ttl = ttl.trim().clone()
+    move r
+}
+
+pub fn GenerateRequest.with_prompt_cache_retention(move r: GenerateRequest, retention: str) -> GenerateRequest {
+    r.prompt_cache_retention = retention.trim().clone()
+    move r
+}
+
+pub fn GenerateRequest.with_cached_content(move r: GenerateRequest, name: str) -> GenerateRequest {
+    r.cached_content = name.trim().clone()
+    move r
+}
+
+pub fn GenerateRequest.with_schema_fallback(move r: GenerateRequest, enabled: bool) -> GenerateRequest {
+    r.schema_fallback = enabled
+    move r
+}
+
+pub fn GenerateRequest.with_header(move r: GenerateRequest, key: str, value: str) -> GenerateRequest {
+    r.extra_headers.push((key.clone(), value.clone()))
+    move r
+}
+
+/// Specification for creating an explicit Gemini cached content resource.
+@derive(Eq, Show)
+pub struct CachedContentSpec {
+    pub model: str = "",
+    pub system: str = "",
+    pub messages: Vec<Message> = [],
+    pub tools: Vec<ToolDef> = [],
+    pub ttl_seconds: u64 = 3_600,
+    pub display_name: str = "",
+}
+
+/// Metadata returned when creating an explicit Gemini cached content resource.
+@derive(Eq, Show)
+pub struct CachedContentInfo {
+    pub name: str = "",
+    pub model: str = "",
+    pub expire_time: str = "",
+    pub total_token_count: u64 = 0,
+}
+
 pub fn GenerateRequest.with_tools(move r: GenerateRequest, move tools: Vec<ToolDef>) -> GenerateRequest {
     r.tools = move tools
     move r
@@ -790,6 +840,7 @@ pub struct GenerateResponse {
     pub used_fallback: bool = false,
     pub attempts: u64 = 1,
     pub steps: u64 = 1,
+    pub ttft_ms: u64 = 0,
     pub raw_body: str = "",
 }
 
@@ -839,6 +890,7 @@ pub enum AiError {
     StreamProtocol { message: str },
     InvalidResponse { message: str, raw: str },
     DecodeFailed { message: str, raw: str },
+    ProviderUnavailable { message: str },
 }
 
 pub fn AiError.message(err: AiError) -> str {
@@ -854,6 +906,7 @@ pub fn AiError.message(err: AiError) -> str {
         .StreamProtocol { message } => message.clone()
         .InvalidResponse { message, .. } => message.clone()
         .DecodeFailed { message, .. } => message.clone()
+        .ProviderUnavailable { message } => message.clone()
     }
 }
 
@@ -869,7 +922,7 @@ pub fn AiError.is_retryable(err: AiError) -> bool {
 pub fn AiError.is_fallback_eligible(err: AiError) -> bool {
     match err {
         .Http { status, retryable, .. } => retryable || status == 429 || status >= 500
-        .Transport { .. } | .StreamProtocol { .. } => true
+        .Transport { .. } | .StreamProtocol { .. } | .ProviderUnavailable { .. } => true
         .MissingConfig { .. }
         | .InvalidRequest { .. }
         | .Unsupported { .. }

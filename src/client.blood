@@ -166,6 +166,11 @@ pub fn generate_object<T: std.Json + std.JsonSchema>(
         prompt_caching: req.prompt_caching,
         prompt_cache_key: req.prompt_cache_key.clone(),
         prompt_caching_system_only: req.prompt_caching_system_only,
+        prompt_cache_ttl: req.prompt_cache_ttl.clone(),
+        prompt_cache_retention: req.prompt_cache_retention.clone(),
+        cached_content: req.cached_content.clone(),
+        schema_fallback: req.schema_fallback,
+        extra_headers: req.extra_headers.clone(),
         model_override: req.model_override.clone(),
     }
     let repaired = Ai.generate(model, repair_req)?
@@ -304,12 +309,90 @@ pub fn decide(
                             out.attempts = primary_attempts + out.attempts
                             return move out
                         }
-                        .Err((fb_err, _)) => fail fb_err
+                        .Err((fb_err, _)) => fail combine_decision_errors(primary_err, move fb_err)
                     }
                 }
             }
             fail primary_err
         }
+    }
+}
+
+/// Run semantic decision triage guarded by a `CircuitBreaker`, short-circuiting to `fallback`
+/// (or failing fast with `AiError.ProviderUnavailable`) when the breaker is open.
+pub fn decide_with_breaker(
+    breaker: CircuitBreaker,
+    primary: DecisionConfig,
+    fallback: Option<DecisionConfig>,
+    state_json: str,
+    questions: Vec<DecisionQuestion>,
+) -> DecisionResult needs { http.Client, std.sys.Clock } fails { AiError } {
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    if !breaker.allow(now_ms) {
+        match fallback {
+            .Some(fb) => {
+                match call_decision_counted(fb, state_json, questions) {
+                    .Ok(res) => {
+                        let out = move res
+                        out.used_fallback = true
+                        return move out
+                    }
+                    .Err((fb_err, _)) => fail fb_err
+                }
+            }
+            .None => fail AiError.ProviderUnavailable {
+                message: "circuit breaker open for decision primary '${primary.model}'",
+            }
+        }
+    }
+    match call_decision_counted(primary, state_json, questions) {
+        .Ok(res) => {
+            breaker.record_success()
+            move res
+        }
+        .Err((primary_err, primary_attempts)) => {
+            if AiError.is_fallback_eligible(primary_err) {
+                breaker.record_failure(std.sys.Clock.now() / 1_000_000u64)
+            } else {
+                breaker.release_probe()
+            }
+            if fallback is .Some(fb) {
+                if is_decision_fallback_eligible(primary_err, primary.fallback_on_decode_error) {
+                    match call_decision_counted(fb, state_json, questions) {
+                        .Ok(res) => {
+                            let out = move res
+                            out.used_fallback = true
+                            out.attempts = primary_attempts + out.attempts
+                            return move out
+                        }
+                        .Err((fb_err, _)) => fail combine_decision_errors(primary_err, move fb_err)
+                    }
+                }
+            }
+            fail primary_err
+        }
+    }
+}
+
+priv fn combine_decision_errors(primary_err: AiError, move fb_err: AiError) -> AiError {
+    let combined = "primary: ${AiError.message(primary_err)}; fallback: ${AiError.message(fb_err)}"
+    match move fb_err {
+        .Http { status, provider, retryable, retry_after_ms, .. } => .Http {
+            status,
+            provider,
+            message: combined,
+            retryable,
+            retry_after_ms,
+        }
+        .Transport { kind, retryable, .. } => .Transport { kind, message: combined, retryable }
+        .InvalidResponse { raw, .. } => .InvalidResponse { message: combined, raw }
+        .DecodeFailed { raw, .. } => .DecodeFailed { message: combined, raw }
+        .InvalidRequest { .. } => .InvalidRequest { message: combined }
+        .MissingConfig { .. } => .MissingConfig { message: combined }
+        .ContextOverflow { raw, .. } => .ContextOverflow { message: combined, raw }
+        .StreamProtocol { .. } => .StreamProtocol { message: combined }
+        .ProviderUnavailable { .. } => .ProviderUnavailable { message: combined }
+        other => other
     }
 }
 
@@ -321,7 +404,11 @@ priv fn is_decision_fallback_eligible(err: AiError, fallback_on_decode_error: bo
         return false
     }
     match err {
-        .InvalidResponse { .. } | .DecodeFailed { .. } | .Http { .. } => true
+        .InvalidResponse { .. }
+        | .DecodeFailed { .. }
+        | .Http { .. }
+        | .Unsupported { .. }
+        | .GenerationBlocked { .. } => true
         _ => false
     }
 }

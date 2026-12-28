@@ -1,0 +1,200 @@
+namespace aiconnect
+
+/// Configuration for `CircuitBreaker` failure thresholds and open cooldown.
+@derive(Eq, Show, Copy)
+pub struct CircuitBreakerConfig {
+    pub failure_threshold: u64 = 2,
+    pub open_duration_ms: u64 = 30_000,
+}
+
+/// Current state of a `CircuitBreaker`.
+@derive(Eq, Show, Copy)
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+@derive(Copy)
+priv struct CircuitBreakerState {
+    mode: CircuitState = .Closed,
+    consecutive_failures: u64 = 0,
+    opened_at_ms: u64 = 0,
+    half_open_in_flight: bool = false,
+}
+
+/// Thread-safe circuit breaker supporting `Closed` -> `Open` -> `HalfOpen` (single probe) transitions.
+pub linear struct CircuitBreaker {
+    priv cfg: CircuitBreakerConfig,
+    priv state: std.sync.Shared<std.sync.Mutex<CircuitBreakerState>>,
+}
+
+/// Create a new closed `CircuitBreaker` with the provided configuration.
+pub fn CircuitBreaker.new(cfg: CircuitBreakerConfig) -> CircuitBreaker {
+    CircuitBreaker {
+        cfg,
+        state: std.sync.Shared.new_mutex<CircuitBreakerState>(CircuitBreakerState {}),
+    }
+}
+
+/// Return a handle sharing the same underlying circuit breaker state.
+pub fn CircuitBreaker.share(cb: CircuitBreaker) -> CircuitBreaker {
+    CircuitBreaker {
+        cfg: cb.cfg,
+        state: std.sync.Shared.share<std.sync.Mutex<CircuitBreakerState>>(cb.state),
+    }
+}
+
+/// Release this `CircuitBreaker` handle.
+pub fn CircuitBreaker.release(move cb: CircuitBreaker) {
+    let CircuitBreaker { state, .. } = move cb
+    std.sync.Shared.release_mutex<CircuitBreakerState>(move state)
+}
+
+/// Check whether `cb` permits a request at `now_ms` using raw breaker config and shared state.
+pub fn breaker_allow_raw(
+    cfg: CircuitBreakerConfig,
+    state: view std.sync.Shared<std.sync.Mutex<CircuitBreakerState>>,
+    now_ms: u64,
+) -> bool {
+    let open_duration_ms = cfg.open_duration_ms
+    std.sync.Shared.with_mutex<CircuitBreakerState, bool>(
+        state,
+        |mut st: CircuitBreakerState| -> bool {
+            match st.mode {
+                .Closed => true
+                .Open => {
+                    if now_ms >= st.opened_at_ms && (now_ms - st.opened_at_ms) >= open_duration_ms {
+                        st.mode = .HalfOpen
+                        st.half_open_in_flight = true
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .HalfOpen => {
+                    if !st.half_open_in_flight {
+                        st.half_open_in_flight = true
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        },
+    )
+}
+
+/// Record a success on raw breaker state.
+pub fn breaker_record_success_raw(
+    state: view std.sync.Shared<std.sync.Mutex<CircuitBreakerState>>,
+) {
+    std.sync.Shared.with_mutex<CircuitBreakerState, ()>(
+        state,
+        |mut st: CircuitBreakerState| {
+            st.mode = .Closed
+            st.consecutive_failures = 0u64
+            st.opened_at_ms = 0u64
+            st.half_open_in_flight = false
+        },
+    )
+}
+
+/// Record a failure on raw breaker state.
+pub fn breaker_record_failure_raw(
+    cfg: CircuitBreakerConfig,
+    state: view std.sync.Shared<std.sync.Mutex<CircuitBreakerState>>,
+    now_ms: u64,
+) {
+    let threshold = if cfg.failure_threshold == 0u64 { 1u64 } else { cfg.failure_threshold }
+    std.sync.Shared.with_mutex<CircuitBreakerState, ()>(
+        state,
+        |mut st: CircuitBreakerState| {
+            match st.mode {
+                .Closed => {
+                    st.consecutive_failures += 1u64
+                    if st.consecutive_failures >= threshold {
+                        st.mode = .Open
+                        st.opened_at_ms = now_ms
+                        st.half_open_in_flight = false
+                    }
+                }
+                .HalfOpen => {
+                    st.consecutive_failures += 1u64
+                    st.mode = .Open
+                    st.opened_at_ms = now_ms
+                    st.half_open_in_flight = false
+                }
+                .Open => {
+                    st.consecutive_failures += 1u64
+                    st.opened_at_ms = now_ms
+                    st.half_open_in_flight = false
+                }
+            }
+        },
+    )
+}
+
+/// Release an in-flight `HalfOpen` probe slot on raw breaker state.
+pub fn breaker_release_probe_raw(
+    state: view std.sync.Shared<std.sync.Mutex<CircuitBreakerState>>,
+) {
+    std.sync.Shared.with_mutex<CircuitBreakerState, ()>(
+        state,
+        |mut st: CircuitBreakerState| {
+            if st.mode == .HalfOpen {
+                st.half_open_in_flight = false
+            }
+        },
+    )
+}
+
+/// Return the immutable configuration of a `CircuitBreaker`.
+pub fn breaker_config(cb: CircuitBreaker) -> CircuitBreakerConfig {
+    cb.cfg
+}
+
+/// Extract the underlying shared mutex handle from a `CircuitBreaker`.
+pub fn breaker_into_state(move cb: CircuitBreaker) -> std.sync.Shared<std.sync.Mutex<CircuitBreakerState>> {
+    let CircuitBreaker { state, .. } = move cb
+    move state
+}
+
+/// Release a raw shared breaker mutex handle.
+pub fn breaker_release_state(move state: std.sync.Shared<std.sync.Mutex<CircuitBreakerState>>) {
+    std.sync.Shared.release_mutex<CircuitBreakerState>(move state)
+}
+
+/// Return `true` if a request is permitted to attempt the primary provider at `now_ms`.
+/// When the open cooldown has elapsed, transitions to `HalfOpen` and admits a single probe.
+pub fn CircuitBreaker.allow(cb: CircuitBreaker, now_ms: u64) -> bool {
+    breaker_allow_raw(cb.cfg, cb.state, now_ms)
+}
+
+/// Record a successful call, closing the circuit and clearing consecutive failures.
+pub fn CircuitBreaker.record_success(cb: CircuitBreaker) {
+    breaker_record_success_raw(cb.state)
+}
+
+/// Record a provider/transport failure, opening the circuit once `failure_threshold` is reached
+/// or immediately re-opening if a `HalfOpen` probe failed.
+pub fn CircuitBreaker.record_failure(cb: CircuitBreaker, now_ms: u64) {
+    breaker_record_failure_raw(cb.cfg, cb.state, now_ms)
+}
+
+/// Release an in-flight `HalfOpen` probe slot after a non-provider error without tripping the circuit.
+pub fn CircuitBreaker.release_probe(cb: CircuitBreaker) {
+    breaker_release_probe_raw(cb.state)
+}
+
+/// Return `true` when the breaker is currently `Open` and its cooldown has not yet elapsed at `now_ms`.
+pub fn CircuitBreaker.is_open(cb: CircuitBreaker, now_ms: u64) -> bool {
+    let open_duration_ms = cb.cfg.open_duration_ms
+    std.sync.Shared.with_mutex<CircuitBreakerState, bool>(
+        cb.state,
+        |mut st: CircuitBreakerState| -> bool {
+            let elapsed = now_ms >= st.opened_at_ms && (now_ms - st.opened_at_ms) >= open_duration_ms
+            st.mode == .Open && !elapsed
+        },
+    )
+}

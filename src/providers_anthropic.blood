@@ -21,8 +21,20 @@ priv fn reasoning_budget_for(effort: str) -> u64 {
 }
 
 /// True when `encode_request` should inject a forced tool matching `response_schema`.
+/// Disabled when extended thinking is enabled because Anthropic rejects forced `tool_choice` with thinking.
 pub fn uses_schema_tool_trick(req: aiconnect.GenerateRequest) -> bool {
-    req.response_schema.is_some() && req.tools.is_empty()
+    let thinking_enabled = reasoning_budget_for(req.reasoning_effort) > 0u64
+    req.response_schema.is_some() && req.tools.is_empty() && !thinking_enabled
+}
+
+priv fn write_cache_control(mut w: std.json.Writer, ttl: str) {
+    w.key("cache_control")
+    w.begin_object()
+    w.field_str("type", "ephemeral")
+    if ttl.trim() == "1h" {
+        w.field_str("ttl", "1h")
+    }
+    w.end_object()
 }
 
 pub fn encode_request(
@@ -40,7 +52,16 @@ pub fn encode_request(
         max_tok = budget + 1_024u64
     }
     let use_cache = req.prompt_caching && caps.prompt_caching
+    let cache_ttl = req.prompt_cache_ttl.trim()
     let cache_messages = use_cache && !req.prompt_caching_system_only && msgs.len() > 1
+    let schema_fallback_instruction = if !use_tool_trick && thinking_enabled {
+        match req.response_schema {
+            .Some(rs) => "Return ONLY a valid JSON object matching this schema (no markdown fences or extra prose): ${rs.schema_json}"
+            .None => ""
+        }
+    } else {
+        ""
+    }
 
     let w = std.json.Writer.new()
     w.begin_object()
@@ -49,8 +70,8 @@ pub fn encode_request(
     if stream {
         w.field_bool("stream", true)
     }
-    if !req.system.trim().is_empty() {
-        write_system_field(mut w, req.system, use_cache)
+    if !req.system.trim().is_empty() || !schema_fallback_instruction.is_empty() {
+        write_system_field(mut w, req.system, schema_fallback_instruction, use_cache, cache_ttl)
     }
     if thinking_enabled {
         w.key("thinking")
@@ -73,11 +94,11 @@ pub fn encode_request(
     for i in 0..msgs.len() {
         let m = msgs[i]
         if m.role == .System { continue }
-        encode_message(mut w, m, cache_messages && i.to_i64() == last_user_idx)
+        encode_message(mut w, m, cache_messages && i.to_i64() == last_user_idx, cache_ttl)
     }
     w.end_array()
 
-    write_tools_and_choice(mut w, req, use_tool_trick)
+    write_tools_and_choice(mut w, req, use_tool_trick, use_cache, cache_ttl)
     w.end_object()
     w.finish()
 }
@@ -92,25 +113,53 @@ priv fn find_last_user_idx(msgs: Vec<aiconnect.Message>) -> i64 {
     last_user_idx
 }
 
-priv fn write_system_field(mut w: std.json.Writer, system: str, use_cache: bool) {
+priv fn write_system_field(
+    mut w: std.json.Writer,
+    system: str,
+    schema_instruction: str,
+    use_cache: bool,
+    cache_ttl: str,
+) {
+    let has_sys = !system.trim().is_empty()
+    let has_inst = !schema_instruction.is_empty()
     if !use_cache {
-        w.field_str("system", system)
+        if has_sys && has_inst {
+            w.field_str("system", "${system}\n\n${schema_instruction}")
+        } else if has_sys {
+            w.field_str("system", system)
+        } else {
+            w.field_str("system", schema_instruction)
+        }
         return
     }
     w.key("system")
     w.begin_array()
-    w.begin_object()
-    w.field_str("type", "text")
-    w.field_str("text", system)
-    w.key("cache_control")
-    w.begin_object()
-    w.field_str("type", "ephemeral")
-    w.end_object()
-    w.end_object()
+    if has_sys {
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", system)
+        write_cache_control(mut w, cache_ttl)
+        w.end_object()
+    }
+    if has_inst {
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", schema_instruction)
+        if !has_sys {
+            write_cache_control(mut w, cache_ttl)
+        }
+        w.end_object()
+    }
     w.end_array()
 }
 
-priv fn write_tools_and_choice(mut w: std.json.Writer, req: aiconnect.GenerateRequest, use_tool_trick: bool) {
+priv fn write_tools_and_choice(
+    mut w: std.json.Writer,
+    req: aiconnect.GenerateRequest,
+    use_tool_trick: bool,
+    use_cache: bool,
+    cache_ttl: str,
+) {
     if use_tool_trick {
         let .Some(rs) = req.response_schema else { return }
         let tname = if rs.name.trim().is_empty() { "response" } else { rs.name.trim() }
@@ -120,6 +169,9 @@ priv fn write_tools_and_choice(mut w: std.json.Writer, req: aiconnect.GenerateRe
         w.field_str("name", tname)
         w.field_str("description", "Return the structured response matching the input schema.")
         aiconnect.json.write_raw_or_empty_obj(mut w, "input_schema", rs.schema_json)
+        if use_cache {
+            write_cache_control(mut w, cache_ttl)
+        }
         w.end_object()
         w.end_array()
         w.key("tool_choice")
@@ -138,6 +190,9 @@ priv fn write_tools_and_choice(mut w: std.json.Writer, req: aiconnect.GenerateRe
         w.field_str("name", td.name)
         w.field_str("description", td.description)
         aiconnect.json.write_raw_or_empty_obj(mut w, "input_schema", td.parameters_json)
+        if use_cache && i + 1 == req.tools.len() {
+            write_cache_control(mut w, cache_ttl)
+        }
         w.end_object()
     }
     w.end_array()
@@ -156,7 +211,7 @@ priv fn write_tools_and_choice(mut w: std.json.Writer, req: aiconnect.GenerateRe
     w.end_object()
 }
 
-priv fn encode_message(mut w: std.json.Writer, m: aiconnect.Message, cache_last: bool) {
+priv fn encode_message(mut w: std.json.Writer, m: aiconnect.Message, cache_last: bool, cache_ttl: str) {
     let role_str = if m.role == .Assistant { "assistant" } else { "user" }
     w.begin_object()
     w.field_str("role", role_str)
@@ -171,10 +226,7 @@ priv fn encode_message(mut w: std.json.Writer, m: aiconnect.Message, cache_last:
                 w.field_str("type", "text")
                 w.field_str("text", t)
                 if add_cache {
-                    w.key("cache_control")
-                    w.begin_object()
-                    w.field_str("type", "ephemeral")
-                    w.end_object()
+                    write_cache_control(mut w, cache_ttl)
                 }
                 w.end_object()
             }
@@ -197,10 +249,7 @@ priv fn encode_message(mut w: std.json.Writer, m: aiconnect.Message, cache_last:
                 w.field_str("data", data)
                 w.end_object()
                 if add_cache {
-                    w.key("cache_control")
-                    w.begin_object()
-                    w.field_str("type", "ephemeral")
-                    w.end_object()
+                    write_cache_control(mut w, cache_ttl)
                 }
                 w.end_object()
             }
@@ -213,10 +262,7 @@ priv fn encode_message(mut w: std.json.Writer, m: aiconnect.Message, cache_last:
                 w.field_str("url", url)
                 w.end_object()
                 if add_cache {
-                    w.key("cache_control")
-                    w.begin_object()
-                    w.field_str("type", "ephemeral")
-                    w.end_object()
+                    write_cache_control(mut w, cache_ttl)
                 }
                 w.end_object()
             }
@@ -237,10 +283,7 @@ priv fn encode_message(mut w: std.json.Writer, m: aiconnect.Message, cache_last:
                     w.field_bool("is_error", true)
                 }
                 if add_cache {
-                    w.key("cache_control")
-                    w.begin_object()
-                    w.field_str("type", "ephemeral")
-                    w.end_object()
+                    write_cache_control(mut w, cache_ttl)
                 }
                 w.end_object()
             }

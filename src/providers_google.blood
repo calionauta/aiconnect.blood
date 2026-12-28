@@ -11,6 +11,163 @@ pub fn generate_endpoint(base_url: str, model: str, stream: bool) -> str {
     }
 }
 
+/// Build the Gemini explicit context caching endpoint URL for collection or single resource.
+pub fn cached_contents_endpoint(base_url: str, name: str = "") -> str {
+    let url = base_url.trim()
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    let base = if url.ends_with("/v1beta") || url.ends_with("/v1") { url } else { "${url}/v1beta" }
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return "${base}/cachedContents"
+    }
+    if trimmed.starts_with("cachedContents/") {
+        return "${base}/${trimmed}"
+    }
+    "${base}/cachedContents/${trimmed}"
+}
+
+/// Create an explicit Gemini cached content resource and return its metadata.
+pub fn create_cached_content(
+    model: aiconnect.Model,
+    spec: aiconnect.CachedContentSpec,
+) -> aiconnect.CachedContentInfo needs { http.Client, std.sys.Clock } fails { aiconnect.AiError } {
+    aiconnect.validate_model(model)?
+    if model.provider != .Google {
+        fail aiconnect.AiError.Unsupported {
+            provider: aiconnect.ProviderKind.as_str(model.provider),
+            model: model.model.clone(),
+            capability: "cached_content",
+        }
+    }
+    let raw_model = if !spec.model.trim().is_empty() {
+        spec.model.trim().clone()
+    } else {
+        model.model.trim().clone()
+    }
+    let wire_model = if raw_model.starts_with("models/") { raw_model } else { "models/${raw_model}" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", wire_model)
+    if !spec.display_name.trim().is_empty() {
+        w.field_str("displayName", spec.display_name.trim())
+    }
+    if !spec.system.trim().is_empty() {
+        write_google_system(mut w, spec.system)
+    }
+    if !spec.messages.is_empty() {
+        let msgs = aiconnect.normalize_tool_messages(spec.messages)
+        write_google_contents(mut w, msgs)
+    }
+    write_google_tools(mut w, spec.tools)
+    if spec.ttl_seconds > 0u64 {
+        w.field_str("ttl", "${spec.ttl_seconds}s")
+    }
+    w.end_object()
+    let body = w.finish()
+    let url = cached_contents_endpoint(aiconnect.Model.effective_base_url(model), "")
+    let timeouts = aiconnect.transport.TimeoutConfig {
+        timeout_ms: model.timeout_ms,
+        headers_timeout_ms: model.headers_timeout_ms,
+        idle_timeout_ms: model.idle_timeout_ms,
+        total_deadline_ms: model.total_deadline_ms,
+    }
+    let (raw_body, _) = aiconnect.transport.post_json_with_retry_cfg(
+        url,
+        body,
+        .Google,
+        model.api_key,
+        model.default_headers,
+        timeouts,
+        model.max_retries,
+        model.retry_base_ms,
+        model.max_retry_ms,
+    )?
+    let val = match try std.json.Value.parse(raw_body) {
+        .Ok(v) => v
+        .Err(bad) => fail aiconnect.AiError.InvalidResponse {
+            message: "invalid gemini cachedContent json at offset ${bad.at}",
+            raw: raw_body.clone(),
+        }
+    }
+    let name = aiconnect.json.get_str(val, "name") ?? ""
+    if name.trim().is_empty() {
+        fail aiconnect.AiError.InvalidResponse {
+            message: "gemini cachedContent response missing name",
+            raw: raw_body.clone(),
+        }
+    }
+    let total_tokens = match val.get_view("usageMetadata") {
+        .Some(u) => aiconnect.json.get_u64(u, "totalTokenCount") ?? 0u64
+        .None => 0u64
+    }
+    aiconnect.CachedContentInfo {
+        name,
+        model: aiconnect.json.get_str(val, "model") ?? wire_model,
+        expire_time: aiconnect.json.get_str(val, "expireTime") ?? "",
+        total_token_count: total_tokens,
+    }
+}
+
+/// Delete an explicit Gemini cached content resource by name.
+pub fn delete_cached_content(
+    model: aiconnect.Model,
+    name: str,
+) -> () needs { http.Client } fails { aiconnect.AiError } {
+    aiconnect.validate_model(model)?
+    if model.provider != .Google {
+        fail aiconnect.AiError.Unsupported {
+            provider: aiconnect.ProviderKind.as_str(model.provider),
+            model: model.model.clone(),
+            capability: "cached_content",
+        }
+    }
+    if name.trim().is_empty() {
+        fail aiconnect.AiError.InvalidRequest { message: "cached_content name is required" }
+    }
+    let url = cached_contents_endpoint(aiconnect.Model.effective_base_url(model), name)
+    let total_ms = if model.timeout_ms > 0u64 { model.timeout_ms } else { 75_000u64 }
+    let timeout = http.ClientTimeout {
+        connect_ms: std.num.min<u64>(10_000u64, total_ms),
+        headers_ms: total_ms,
+        total_ms,
+        idle_ms: total_ms,
+    }
+    let req = http.ClientRequest.delete(url).with_timeout(timeout)
+    let key = model.api_key.trim()
+    if !key.is_empty() {
+        req = try { req.with_header("x-goog-api-key", key)? } catch {
+            _ => fail aiconnect.AiError.MissingConfig { message: "invalid x-goog-api-key header" }
+        }
+    }
+    for i in 0..model.default_headers.len() {
+        let (k, v) = model.default_headers[i]
+        req = try { req.with_header(k, v)? } catch {
+            _ => fail aiconnect.AiError.MissingConfig { message: "invalid header: $k" }
+        }
+    }
+    let res = try http.Client.execute(req)
+    match res {
+        .Ok(resp) => {
+            let text = match try resp.text() {
+                .Ok(t) => t
+                .Err(_) => ""
+            }
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                return ()
+            }
+            fail aiconnect.transport.classify_http_error(
+                .Google,
+                resp.status,
+                text,
+                resp.header("retry-after-ms"),
+                resp.header("retry-after"),
+                model.max_retry_ms,
+            )
+        }
+        .Err(ce) => fail aiconnect.transport.classify_client_error(ce)
+    }
+}
+
 pub fn encode_request(
     model: str,
     caps: aiconnect.ModelCapabilities,
@@ -19,6 +176,9 @@ pub fn encode_request(
     let msgs = aiconnect.normalize_tool_messages(req.messages)
     let w = std.json.Writer.new()
     w.begin_object()
+    if !req.cached_content.trim().is_empty() {
+        w.field_str("cachedContent", req.cached_content.trim())
+    }
     if !req.system.trim().is_empty() {
         write_google_system(mut w, req.system)
     }
@@ -367,7 +527,7 @@ pub fn decode_sse_frame_indexed(
     if !has_candidate && check_prompt_feedback_block(val, data) is .None {
         if val.get_view("usageMetadata") is .Some(u) {
             let usage = decode_usage(u)
-            if usage.total_tokens > 0 || usage.input_tokens > 0 || usage.output_tokens > 0 {
+            if usage.total_tokens > 0 || usage.input_tokens > 0 || usage.output_tokens > 0 || usage.cache_read_tokens > 0 {
                 out.push(.UsageUpdate(usage))
             }
             return false
@@ -392,7 +552,7 @@ pub fn decode_sse_frame_indexed(
                     arguments_delta: tc.arguments_json.clone(),
                 })
             }
-            if resp.usage.total_tokens > 0 || resp.usage.input_tokens > 0 || resp.usage.output_tokens > 0 {
+            if resp.usage.total_tokens > 0 || resp.usage.input_tokens > 0 || resp.usage.output_tokens > 0 || resp.usage.cache_read_tokens > 0 {
                 out.push(.UsageUpdate(resp.usage))
             }
             if resp.finish_reason != .Unknown {

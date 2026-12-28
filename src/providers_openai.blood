@@ -33,8 +33,10 @@ pub fn encode_request(
         w.field_bool("include_usage", true)
         w.end_object()
     }
+    let suppress_temp = aiconnect.is_openai_reasoning_model(model)
+        && aiconnect.is_active_reasoning_effort(req.reasoning_effort)
     if req.temperature is .Some(t) {
-        if caps.temperature {
+        if caps.temperature && !suppress_temp {
             w.field_f64("temperature", t)
         }
     }
@@ -80,6 +82,9 @@ pub fn encode_request(
     }
     if !req.prompt_cache_key.trim().is_empty() {
         w.field_str("prompt_cache_key", req.prompt_cache_key.trim())
+    }
+    if !req.prompt_cache_retention.trim().is_empty() {
+        w.field_str("prompt_cache_retention", req.prompt_cache_retention.trim())
     }
     aiconnect.write_function_tools_field(mut w, req.tools)
     if req.tool_choice is .Some(tc) {
@@ -355,10 +360,16 @@ priv fn decode_usage(u: std.json.Value) -> aiconnect.Usage {
     let inp = aiconnect.json.get_u64(u, "prompt_tokens") ?? 0
     let out = aiconnect.json.get_u64(u, "completion_tokens") ?? 0
     let tot = aiconnect.json.get_u64(u, "total_tokens") ?? (inp + out)
-    let cache_read: u64 = match u.get_view("prompt_tokens_details") {
+    let cache_read_detail: u64 = match u.get_view("prompt_tokens_details") {
         .Some(d) => aiconnect.json.get_u64(d, "cached_tokens") ?? 0
         .None => 0
     }
+    let cache_read = if cache_read_detail > 0u64 {
+        cache_read_detail
+    } else {
+        aiconnect.json.get_u64(u, "prompt_cache_hit_tokens") ?? 0
+    }
+    let cache_write = aiconnect.json.get_u64(u, "cache_creation_input_tokens") ?? 0
     let reasoning_toks: u64 = match u.get_view("completion_tokens_details") {
         .Some(d) => aiconnect.json.get_u64(d, "reasoning_tokens") ?? 0
         .None => 0
@@ -369,6 +380,6 @@ priv fn decode_usage(u: std.json.Value) -> aiconnect.Usage {
         total_tokens: tot,
         reasoning_tokens: reasoning_toks,
         cache_read_tokens: cache_read,
-        cache_write_tokens: 0,
+        cache_write_tokens: cache_write,
     }
 }

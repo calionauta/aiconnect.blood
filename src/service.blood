@@ -468,6 +468,120 @@ priv fn live_next_event_slot(mut slot: LiveSlot) -> Option<StreamEvent> needs { 
     }
 }
 
+priv fn merge_headers(base: Vec<(str, str)>, extra: Vec<(str, str)>) -> Vec<(str, str)> {
+    if extra.is_empty() {
+        return base.clone()
+    }
+    let out: Vec<(str, str)> = []
+    for i in 0..base.len() {
+        out.push((base[i].0.clone(), base[i].1.clone()))
+    }
+    for i in 0..extra.len() {
+        let key_lower = lower_ascii(extra[i].0.trim())
+        let replaced = for j in 0..out.len() {
+            if lower_ascii(out[j].0.trim()) == key_lower {
+                out[j] = (extra[i].0.clone(), extra[i].1.clone())
+                break true
+            }
+        } else { false }
+        if !replaced {
+            out.push((extra[i].0.clone(), extra[i].1.clone()))
+        }
+    }
+    out
+}
+
+priv fn is_schema_rejection_error(err: AiError) -> bool {
+    match err {
+        .Http { status, message, .. } => {
+            if status != 400u16 {
+                return false
+            }
+            let lower = lower_ascii(message)
+            lower.contains("json_schema")
+                || lower.contains("response_format")
+                || lower.contains("responseschema")
+                || lower.contains("response_schema")
+        }
+        _ => false
+    }
+}
+
+priv fn downgrade_schema_request(req: GenerateRequest) -> GenerateRequest {
+    let downgraded = req.clone()
+    downgraded.response_schema = .None
+    downgraded.json_mode = true
+    downgraded.schema_fallback = false
+    downgraded
+}
+
+priv fn decode_provider_response(
+    provider: ProviderKind,
+    raw_body: str,
+    model_id: str,
+    forced_tool: str,
+) -> Result<GenerateResponse, AiError> {
+    match provider {
+        .OpenAI | .OpenRouter | .Compat => aiconnect.openai.decode_response(raw_body, model_id, ProviderKind.as_str(provider))
+        .Anthropic => aiconnect.anthropic.decode_response(raw_body, model_id, forced_tool)
+        .Google => aiconnect.google.decode_response(raw_body, model_id)
+        .Ollama => aiconnect.ollama.decode_response(raw_body, model_id)
+    }
+}
+
+priv fn live_generate_once(
+    model: Model,
+    req: GenerateRequest,
+    model_id: str,
+    headers: Vec<(str, str)>,
+    timeouts: aiconnect.transport.TimeoutConfig,
+) -> GenerateResponse needs { http.Client, std.sys.Clock } fails { AiError } {
+    let (url, body, forced_tool) = encode_provider_request(model, model_id, req, false)
+    let (raw_body, attempts) = aiconnect.transport.post_json_with_retry_cfg(
+        url,
+        body,
+        model.provider,
+        model.api_key,
+        headers,
+        timeouts,
+        model.max_retries,
+        model.retry_base_ms,
+        model.max_retry_ms,
+    )?
+    match decode_provider_response(model.provider, raw_body, model_id, forced_tool) {
+        .Ok(resp) => {
+            let out = move resp
+            out.attempts = attempts
+            move out
+        }
+        .Err(err) => fail err
+    }
+}
+
+priv fn live_open_stream_once(
+    store: view std.sync.Shared<std.sync.Mutex<LiveState>>,
+    model: Model,
+    req: GenerateRequest,
+    model_id: str,
+    headers: Vec<(str, str)>,
+    timeouts: aiconnect.transport.TimeoutConfig,
+) -> StreamHandle needs { http.Client, std.sys.Clock } fails { AiError } {
+    let (url, body, forced_tool) = encode_provider_request(model, model_id, req, true)
+    let (opened, _) = aiconnect.transport.open_stream_with_retry_cfg(
+        url,
+        body,
+        model.provider,
+        model.api_key,
+        headers,
+        timeouts,
+        model.max_retries,
+        model.retry_base_ms,
+        model.max_retry_ms,
+    )?
+    let (_, _, bh) = http.OpenedResponse.into_parts(move opened)
+    live_insert_slot(store, model.provider, forced_tool, move bh)
+}
+
 /// Live HTTP-backed `Ai` layer over `http.Client` and `std.sys.Clock`.
 pub layer Ai.Live: Ai needs { http.Client, std.sys.Clock } {
     let store: std.sync.Shared<std.sync.Mutex<LiveState>> = live_state_new()
@@ -476,63 +590,50 @@ pub layer Ai.Live: Ai needs { http.Client, std.sys.Clock } {
     fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
         validate_request(model, req, false)?
         let model_id = resolve_model_id(model, req)
-        let (url, body, forced_tool) = encode_provider_request(model, model_id, req, false)
+        let headers = merge_headers(model.default_headers, req.extra_headers)
         let timeouts = aiconnect.transport.TimeoutConfig {
             timeout_ms: model.timeout_ms,
             headers_timeout_ms: model.headers_timeout_ms,
             idle_timeout_ms: model.idle_timeout_ms,
             total_deadline_ms: model.total_deadline_ms,
         }
-        let (raw_body, attempts) = aiconnect.transport.post_json_with_retry_cfg(
-            url,
-            body,
-            model.provider,
-            model.api_key,
-            model.default_headers,
-            timeouts,
-            model.max_retries,
-            model.retry_base_ms,
-            model.max_retry_ms,
-        )?
-        let parsed = match model.provider {
-            .OpenAI | .OpenRouter | .Compat => aiconnect.openai.decode_response(raw_body, model_id, ProviderKind.as_str(model.provider))
-            .Anthropic => aiconnect.anthropic.decode_response(raw_body, model_id, forced_tool)
-            .Google => aiconnect.google.decode_response(raw_body, model_id)
-            .Ollama => aiconnect.ollama.decode_response(raw_body, model_id)
-        }
-        match parsed {
-            .Ok(resp) => {
-                let out = move resp
-                out.attempts = attempts
-                move out
+        match try live_generate_once(model, req, model_id, headers, timeouts) {
+            .Ok(resp) => move resp
+            .Err(err) => {
+                if req.schema_fallback && req.response_schema.is_some() && is_schema_rejection_error(err) {
+                    let fb_req = downgrade_schema_request(req)
+                    let fb_resp = live_generate_once(model, fb_req, model_id, headers, timeouts)?
+                    let out = move fb_resp
+                    out.attempts += 1u64
+                    move out
+                } else {
+                    fail err
+                }
             }
-            .Err(err) => fail err
         }
     }
 
     fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
         validate_request(model, req, true)?
         let model_id = resolve_model_id(model, req)
-        let (url, body, forced_tool) = encode_provider_request(model, model_id, req, true)
+        let headers = merge_headers(model.default_headers, req.extra_headers)
         let timeouts = aiconnect.transport.TimeoutConfig {
             timeout_ms: model.timeout_ms,
             headers_timeout_ms: model.headers_timeout_ms,
             idle_timeout_ms: model.idle_timeout_ms,
             total_deadline_ms: model.total_deadline_ms,
         }
-        let (opened, _) = aiconnect.transport.open_stream_with_retry_cfg(
-            url,
-            body,
-            model.provider,
-            model.api_key,
-            model.default_headers,
-            timeouts,
-            model.max_retries,
-            model.retry_base_ms,
-            model.max_retry_ms,
-        )?
-        let (_, _, bh) = http.OpenedResponse.into_parts(move opened)
-        live_insert_slot(store, model.provider, forced_tool, move bh)
+        match try live_open_stream_once(store, model, req, model_id, headers, timeouts) {
+            .Ok(h) => move h
+            .Err(err) => {
+                if req.schema_fallback && req.response_schema.is_some() && is_schema_rejection_error(err) {
+                    let fb_req = downgrade_schema_request(req)
+                    live_open_stream_once(store, model, fb_req, model_id, headers, timeouts)?
+                } else {
+                    fail err
+                }
+            }
+        }
     }
 
     fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
@@ -559,6 +660,7 @@ pub layer Ai.Live: Ai needs { http.Client, std.sys.Clock } {
 priv fn adapt_request_for_backup(backup: Model, req: GenerateRequest) -> GenerateRequest {
     let fb_req = req.clone()
     fb_req.model_override = ""
+    fb_req.cached_content = ""
     if !backup.capabilities.temperature {
         fb_req.temperature = .None
     }
@@ -566,7 +668,100 @@ priv fn adapt_request_for_backup(backup: Model, req: GenerateRequest) -> Generat
         fb_req.prompt_caching = false
         fb_req.prompt_caching_system_only = false
     }
+    if backup.provider != .OpenAI {
+        fb_req.prompt_cache_retention = ""
+    }
     fb_req
+}
+
+/// Middleware layer that short-circuits calls when `breaker` is open, routing to `backup` when provided
+/// or failing fast with `AiError.ProviderUnavailable`.
+pub layer Ai.CircuitBreaker(move breaker: CircuitBreaker, backup: Option<Model>): Ai needs { Ai, std.sys.Clock } {
+    let cb_cfg: CircuitBreakerConfig = breaker_config(breaker)
+    let cb_state: std.sync.Shared<std.sync.Mutex<CircuitBreakerState>> = breaker_into_state(move breaker)
+    defer breaker_release_state(move cb_state)
+
+    fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        if !breaker_allow_raw(cb_cfg, cb_state, now_ms) {
+            match backup {
+                .Some(fb) => {
+                    let fb_req = adapt_request_for_backup(fb, req)
+                    let fb_resp = Ai.generate(fb, fb_req)?
+                    fb_resp.used_fallback = true
+                    return move fb_resp
+                }
+                .None => fail AiError.ProviderUnavailable {
+                    message: "circuit breaker open for ${ProviderKind.as_str(model.provider)}/${resolve_model_id(model, req)}",
+                }
+            }
+        }
+        match try Ai.generate(model, req) {
+            .Ok(resp) => {
+                breaker_record_success_raw(cb_state)
+                move resp
+            }
+            .Err(err) => {
+                if AiError.is_fallback_eligible(err) {
+                    breaker_record_failure_raw(cb_cfg, cb_state, std.sys.Clock.now() / 1_000_000u64)
+                    if backup is .Some(fb) {
+                        let fb_req = adapt_request_for_backup(fb, req)
+                        let fb_resp = Ai.generate(fb, fb_req)?
+                        fb_resp.used_fallback = true
+                        return move fb_resp
+                    }
+                } else {
+                    breaker_release_probe_raw(cb_state)
+                }
+                fail err
+            }
+        }
+    }
+
+    fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        if !breaker_allow_raw(cb_cfg, cb_state, now_ms) {
+            match backup {
+                .Some(fb) => {
+                    let fb_req = adapt_request_for_backup(fb, req)
+                    let fb_h = Ai.open_stream(fb, fb_req)?
+                    fb_h.used_fallback = true
+                    return move fb_h
+                }
+                .None => fail AiError.ProviderUnavailable {
+                    message: "circuit breaker open for ${ProviderKind.as_str(model.provider)}/${resolve_model_id(model, req)}",
+                }
+            }
+        }
+        match try Ai.open_stream(model, req) {
+            .Ok(h) => {
+                breaker_record_success_raw(cb_state)
+                move h
+            }
+            .Err(err) => {
+                if AiError.is_fallback_eligible(err) {
+                    breaker_record_failure_raw(cb_cfg, cb_state, std.sys.Clock.now() / 1_000_000u64)
+                    if backup is .Some(fb) {
+                        let fb_req = adapt_request_for_backup(fb, req)
+                        let fb_h = Ai.open_stream(fb, fb_req)?
+                        fb_h.used_fallback = true
+                        return move fb_h
+                    }
+                } else {
+                    breaker_release_probe_raw(cb_state)
+                }
+                fail err
+            }
+        }
+    }
+
+    fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
+        Ai.next_event(mut handle)?
+    }
+
+    fn close_stream(move handle: StreamHandle) {
+        Ai.close_stream(move handle)
+    }
 }
 
 /// Middleware layer that retries eligible failures against `backup`.
@@ -612,8 +807,131 @@ pub layer Ai.Fallback(backup: Model): Ai needs { Ai } {
     }
 }
 
+priv struct LogStreamEntry {
+    issuer: u64,
+    slot: u64,
+    gen: u64,
+    provider: str,
+    model: str,
+    start_ns: u64,
+    first_token_ns: Option<u64>,
+    usage: Usage,
+    used_fallback: bool,
+}
+
+priv struct LogState {
+    streams: Vec<LogStreamEntry>,
+}
+
+priv fn log_elapsed_ms(start_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= start_ns { (now_ns - start_ns) / 1_000_000u64 } else { 0u64 }
+}
+
+priv fn log_record_stream_open(
+    store: view std.sync.Shared<std.sync.Mutex<LogState>>,
+    issuer: u64,
+    slot: u64,
+    gen: u64,
+    provider: str,
+    model: str,
+    start_ns: u64,
+    used_fallback: bool,
+) {
+    std.sync.Shared.with_mutex<LogState, ()>(store, |mut st: LogState| {
+        st.streams.push(LogStreamEntry {
+            issuer,
+            slot,
+            gen,
+            provider: provider.clone(),
+            model: model.clone(),
+            start_ns,
+            first_token_ns: .None,
+            usage: Usage {},
+            used_fallback,
+        })
+    })
+}
+
+priv fn log_record_stream_event(
+    store: view std.sync.Shared<std.sync.Mutex<LogState>>,
+    issuer: u64,
+    slot: u64,
+    gen: u64,
+    ev: StreamEvent,
+    now_ns: u64,
+) {
+    let is_token = match ev {
+        .TextDelta(_) | .ReasoningDelta(_) | .ToolCallDelta { .. } => true
+        _ => false
+    }
+    let usage_opt: Option<Usage> = match ev {
+        .UsageUpdate(u) => .Some(u)
+        _ => .None
+    }
+    if !is_token && usage_opt.is_none() {
+        return
+    }
+    std.sync.Shared.with_mutex<LogState, ()>(store, |mut st: LogState| {
+        for i in 0..st.streams.len() {
+            if st.streams[i].issuer == issuer && st.streams[i].slot == slot && st.streams[i].gen == gen {
+                if is_token && st.streams[i].first_token_ns.is_none() {
+                    st.streams[i].first_token_ns = .Some(now_ns)
+                }
+                if usage_opt is .Some(u) {
+                    if u.input_tokens > 0 { st.streams[i].usage.input_tokens = u.input_tokens }
+                    if u.output_tokens > 0 { st.streams[i].usage.output_tokens = u.output_tokens }
+                    let sum = st.streams[i].usage.input_tokens + st.streams[i].usage.output_tokens
+                    st.streams[i].usage.total_tokens = if u.total_tokens > sum { u.total_tokens } else { sum }
+                    if u.reasoning_tokens > 0 { st.streams[i].usage.reasoning_tokens = u.reasoning_tokens }
+                    if u.cache_read_tokens > 0 { st.streams[i].usage.cache_read_tokens = u.cache_read_tokens }
+                    if u.cache_write_tokens > 0 { st.streams[i].usage.cache_write_tokens = u.cache_write_tokens }
+                }
+                break
+            }
+        }
+    })
+}
+
+priv fn log_take_stream_entry(
+    store: view std.sync.Shared<std.sync.Mutex<LogState>>,
+    issuer: u64,
+    slot: u64,
+    gen: u64,
+) -> Option<LogStreamEntry> {
+    std.sync.Shared.with_mutex<LogState, Option<LogStreamEntry>>(store, |mut st: LogState| -> Option<LogStreamEntry> {
+        let found: Option<u64> = .None
+        for i in 0..st.streams.len() {
+            if st.streams[i].issuer == issuer && st.streams[i].slot == slot && st.streams[i].gen == gen {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else { return .None }
+        let entry = st.streams[idx].clone()
+        let kept: Vec<LogStreamEntry> = []
+        for i in 0..st.streams.len() {
+            if i != idx {
+                kept.push(st.streams[i].clone())
+            }
+        }
+        st.streams = move kept
+        .Some(entry)
+    })
+}
+
+priv fn log_state_new() -> std.sync.Shared<std.sync.Mutex<LogState>> {
+    std.sync.Shared.new_mutex<LogState>(LogState { streams: [] })
+}
+
+priv fn log_state_shutdown(move store: std.sync.Shared<std.sync.Mutex<LogState>>) {
+    std.sync.Shared.release_mutex<LogState>(move store)
+}
+
 /// Structured logging middleware emitting timing, token usage, and failure metadata via `std.Log`.
 pub layer Ai.Log: Ai needs { Ai, std.Log, std.sys.Clock } {
+    let log_store: std.sync.Shared<std.sync.Mutex<LogState>> = log_state_new()
+    defer log_state_shutdown(move log_store)
+
     fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
         let start = std.sys.Clock.now()
         let prov = ProviderKind.as_str(model.provider)
@@ -621,7 +939,7 @@ pub layer Ai.Log: Ai needs { Ai, std.Log, std.sys.Clock } {
         match try Ai.generate(model, req) {
             .Ok(resp) => {
                 let now = std.sys.Clock.now()
-                let elapsed_ms = if now >= start { (now - start) / 1_000_000u64 } else { 0u64 }
+                let elapsed_ms = log_elapsed_ms(start, now)
                 let logged_prov = if !resp.provider.is_empty() { resp.provider.clone() } else { prov }
                 let logged_model = if !resp.model.is_empty() { resp.model.clone() } else { model_id }
                 std.Log.info("aiconnect.generate", [
@@ -639,7 +957,7 @@ pub layer Ai.Log: Ai needs { Ai, std.Log, std.sys.Clock } {
             }
             .Err(err) => {
                 let now = std.sys.Clock.now()
-                let elapsed_ms = if now >= start { (now - start) / 1_000_000u64 } else { 0u64 }
+                let elapsed_ms = log_elapsed_ms(start, now)
                 std.Log.warn("aiconnect.generate.failed", [
                     .Str("provider", prov),
                     .Str("model", model_id),
@@ -652,20 +970,25 @@ pub layer Ai.Log: Ai needs { Ai, std.Log, std.sys.Clock } {
     }
 
     fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
+        let start = std.sys.Clock.now()
         let prov = ProviderKind.as_str(model.provider)
         let model_id = resolve_model_id(model, req)
         match try Ai.open_stream(model, req) {
             .Ok(h) => {
+                log_record_stream_open(log_store, h.issuer, h.slot, h.gen, prov, model_id, start, h.used_fallback)
                 std.Log.info("aiconnect.stream.open", [
                     .Str("provider", prov),
                     .Str("model", model_id),
+                    .Bool("used_fallback", h.used_fallback),
                 ])
                 move h
             }
             .Err(err) => {
+                let elapsed_ms = log_elapsed_ms(start, std.sys.Clock.now())
                 std.Log.warn("aiconnect.stream.failed", [
                     .Str("provider", prov),
                     .Str("model", model_id),
+                    .Uint("duration_ms", elapsed_ms),
                     .Str("error", AiError.message(err)),
                 ])
                 fail err
@@ -674,11 +997,39 @@ pub layer Ai.Log: Ai needs { Ai, std.Log, std.sys.Clock } {
     }
 
     fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
-        Ai.next_event(mut handle)?
+        let ev_opt = Ai.next_event(mut handle)?
+        if ev_opt is .Some(ev) {
+            log_record_stream_event(log_store, handle.issuer, handle.slot, handle.gen, ev, std.sys.Clock.now())
+        }
+        ev_opt
     }
 
     fn close_stream(move handle: StreamHandle) {
+        let issuer = handle.issuer
+        let slot = handle.slot
+        let gen = handle.gen
+        let used_fb = handle.used_fallback
         Ai.close_stream(move handle)
+        if log_take_stream_entry(log_store, issuer, slot, gen) is .Some(entry) {
+            let now = std.sys.Clock.now()
+            let duration_ms = log_elapsed_ms(entry.start_ns, now)
+            let ttft_ms = match entry.first_token_ns {
+                .Some(ft) => log_elapsed_ms(entry.start_ns, ft)
+                .None => 0u64
+            }
+            std.Log.info("aiconnect.stream.done", [
+                .Str("provider", entry.provider),
+                .Str("model", entry.model),
+                .Uint("ttft_ms", ttft_ms),
+                .Uint("duration_ms", duration_ms),
+                .Uint("input_tokens", entry.usage.input_tokens),
+                .Uint("output_tokens", entry.usage.output_tokens),
+                .Uint("reasoning_tokens", entry.usage.reasoning_tokens),
+                .Uint("cache_read_tokens", entry.usage.cache_read_tokens),
+                .Uint("cache_write_tokens", entry.usage.cache_write_tokens),
+                .Bool("used_fallback", entry.used_fallback || used_fb),
+            ])
+        }
     }
 }
 
