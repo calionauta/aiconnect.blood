@@ -40,14 +40,34 @@ pub fn validate_request(m: Model, req: GenerateRequest, streaming: bool) -> () f
     if req.messages.is_empty() {
         fail AiError.InvalidRequest { message: "at least one message is required" }
     }
+    validate_sampling_and_thinking(m, req, pname, model_id, caps)?
+    validate_tools_and_choice(req, pname, model_id, caps)?
+    validate_response_schema(m, req, pname, model_id, caps)?
+    validate_media(m, req, pname, model_id, caps)?
+    if streaming && !caps.streaming {
+        fail AiError.Unsupported { provider: pname, model: model_id, capability: "streaming" }
+    }
+    // prompt_caching is portable/best-effort across OpenAI, OpenRouter, Compat, Google, and Anthropic.
+    if req.prompt_caching && !caps.prompt_caching && m.provider == .Ollama {
+        fail AiError.Unsupported { provider: pname, model: model_id, capability: "prompt_caching" }
+    }
+}
+
+priv fn validate_sampling_and_thinking(
+    m: Model,
+    req: GenerateRequest,
+    pname: str,
+    model_id: str,
+    caps: ModelCapabilities,
+) -> () fails { AiError } {
     if req.temperature is .Some(t) {
         if t < 0.0 || t > 2.0 {
             fail AiError.InvalidRequest { message: "temperature must be between 0.0 and 2.0" }
         }
         if !caps.temperature {
-            fail AiError.Unsupported { provider: pname, model: model_id, capability: "temperature" }
+            fail AiError.Unsupported { provider: pname.clone(), model: model_id.clone(), capability: "temperature" }
         }
-        if m.provider == .Anthropic && !req.reasoning_effort.is_empty() && caps.reasoning {
+        if m.provider == .Anthropic && is_active_reasoning_effort(req.reasoning_effort) && caps.reasoning {
             fail AiError.InvalidRequest {
                 message: "anthropic does not allow temperature when reasoning_effort is enabled",
             }
@@ -58,82 +78,112 @@ pub fn validate_request(m: Model, req: GenerateRequest, streaming: bool) -> () f
             fail AiError.InvalidRequest { message: "max_tokens must be greater than 0" }
         }
     }
+}
+
+priv fn validate_tools_and_choice(
+    req: GenerateRequest,
+    pname: str,
+    model_id: str,
+    caps: ModelCapabilities,
+) -> () fails { AiError } {
     if !req.tools.is_empty() {
         if !caps.tools {
-            fail AiError.Unsupported { provider: pname, model: model_id, capability: "tools" }
+            fail AiError.Unsupported { provider: pname.clone(), model: model_id.clone(), capability: "tools" }
         }
-        for i in 0..req.tools.len() {
-            let td = req.tools[i]
-            if td.name.trim().is_empty() {
-                fail AiError.InvalidRequest { message: "tool name must not be empty" }
-            }
-            let params = td.parameters_json.trim()
-            if !params.is_empty() {
-                let _ = try {
-                    std.json.Value.parse(params)?
-                } catch {
-                    std.json.Bad { .. } => fail AiError.InvalidRequest {
-                        message: "tool '${td.name}' has invalid parameters_json",
-                    }
-                }
-            }
-        }
+        validate_tool_defs(req.tools)?
     }
     if req.tool_choice is .Some(tc) {
-        if req.tools.is_empty() {
-            fail AiError.InvalidRequest { message: "tool_choice requires at least one tool" }
-        }
-        if tc is .Named(target) {
-            let target_trimmed = target.trim()
-            if target_trimmed.is_empty() {
-                fail AiError.InvalidRequest { message: "tool_choice named tool must not be empty" }
-            }
-            let found = false
-            for i in 0..req.tools.len() {
-                if req.tools[i].name == target_trimmed {
-                    found = true
-                    break
-                }
-            }
-            if !found {
-                fail AiError.InvalidRequest { message: "tool_choice references unknown tool '$target_trimmed'" }
-            }
-        }
+        validate_tool_choice(req.tools, tc)?
     }
-    if req.response_schema is .Some(rs) {
-        if !caps.structured_output {
-            fail AiError.Unsupported { provider: pname, model: model_id, capability: "structured_output" }
+}
+
+priv fn validate_tool_defs(tools: Vec<ToolDef>) -> () fails { AiError } {
+    for i in 0..tools.len() {
+        let td = tools[i]
+        if td.name.trim().is_empty() {
+            fail AiError.InvalidRequest { message: "tool name must not be empty" }
         }
-        let s = rs.schema_json.trim()
-        if s.is_empty() {
-            fail AiError.InvalidRequest { message: "response_schema schema_json must not be empty" }
-        }
+        let params = td.parameters_json.trim()
+        if params.is_empty() { continue }
         let _ = try {
-            std.json.Value.parse(s)?
+            std.json.Value.parse(params)?
         } catch {
             std.json.Bad { .. } => fail AiError.InvalidRequest {
-                message: "response_schema '${rs.name}' has invalid JSON",
+                message: "tool '${td.name}' has invalid parameters_json",
             }
         }
     }
+}
+
+priv fn validate_tool_choice(tools: Vec<ToolDef>, tc: ToolChoice) -> () fails { AiError } {
+    if tools.is_empty() {
+        fail AiError.InvalidRequest { message: "tool_choice requires at least one tool" }
+    }
+    let .Named(target) = tc else { return () }
+    let target_trimmed = target.trim()
+    if target_trimmed.is_empty() {
+        fail AiError.InvalidRequest { message: "tool_choice named tool must not be empty" }
+    }
+    let found = for i in 0..tools.len() {
+        if tools[i].name == target_trimmed { break true }
+    } else { false }
+    if !found {
+        fail AiError.InvalidRequest { message: "tool_choice references unknown tool '$target_trimmed'" }
+    }
+}
+
+priv fn validate_response_schema(
+    m: Model,
+    req: GenerateRequest,
+    pname: str,
+    model_id: str,
+    caps: ModelCapabilities,
+) -> () fails { AiError } {
+    let .Some(rs) = req.response_schema else { return () }
+    if !caps.structured_output {
+        fail AiError.Unsupported { provider: pname.clone(), model: model_id.clone(), capability: "structured_output" }
+    }
+    if m.provider == .Anthropic
+        && is_active_reasoning_effort(req.reasoning_effort)
+        && caps.reasoning
+        && aiconnect.anthropic.uses_schema_tool_trick(req)
+    {
+        fail AiError.InvalidRequest {
+            message: "anthropic does not allow thinking with a forced response_schema tool",
+        }
+    }
+    let s = rs.schema_json.trim()
+    if s.is_empty() {
+        fail AiError.InvalidRequest { message: "response_schema schema_json must not be empty" }
+    }
+    let _ = try {
+        std.json.Value.parse(s)?
+    } catch {
+        std.json.Bad { .. } => fail AiError.InvalidRequest {
+            message: "response_schema '${rs.name}' has invalid JSON",
+        }
+    }
+}
+
+priv fn validate_media(
+    m: Model,
+    req: GenerateRequest,
+    pname: str,
+    model_id: str,
+    caps: ModelCapabilities,
+) -> () fails { AiError } {
     for i in 0..req.messages.len() {
         let msg = req.messages[i]
         if Message.has_media(msg) && !caps.vision {
-            fail AiError.Unsupported { provider: pname, model: model_id, capability: "vision" }
+            fail AiError.Unsupported { provider: pname.clone(), model: model_id.clone(), capability: "vision" }
         }
         if m.provider == .Google || m.provider == .Ollama {
             for j in 0..msg.parts.len() {
                 if msg.parts[j] is .ImageUrl { .. } {
-                    fail AiError.Unsupported { provider: pname, model: model_id, capability: "image_url" }
+                    fail AiError.Unsupported { provider: pname.clone(), model: model_id.clone(), capability: "image_url" }
                 }
             }
         }
-    }
-    if streaming && !caps.streaming {
-        fail AiError.Unsupported { provider: pname, model: model_id, capability: "streaming" }
-    }
-    if req.prompt_caching && !caps.prompt_caching {
-        fail AiError.Unsupported { provider: pname, model: model_id, capability: "prompt_caching" }
     }
 }
 

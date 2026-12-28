@@ -11,169 +11,243 @@ pub fn generate_endpoint(base_url: str, model: str, stream: bool) -> str {
     }
 }
 
-pub fn encode_request(req: aiconnect.GenerateRequest) -> str {
+pub fn encode_request(
+    model: str,
+    caps: aiconnect.ModelCapabilities,
+    req: aiconnect.GenerateRequest,
+) -> str {
     let msgs = aiconnect.normalize_tool_messages(req.messages)
     let w = std.json.Writer.new()
     w.begin_object()
     if !req.system.trim().is_empty() {
-        w.key("systemInstruction")
-        w.begin_object()
-        w.key("parts")
-        w.begin_array()
-        w.begin_object()
-        w.field_str("text", req.system)
-        w.end_object()
-        w.end_array()
-        w.end_object()
+        write_google_system(mut w, req.system)
     }
+    write_google_contents(mut w, msgs)
+    write_google_tools(mut w, req.tools)
+    write_google_tool_choice(mut w, req.tool_choice)
+    write_google_generation_config(mut w, model, caps, req)
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_google_system(mut w: std.json.Writer, system: str) {
+    w.key("systemInstruction")
+    w.begin_object()
+    w.key("parts")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("text", system)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_google_part(mut w: std.json.Writer, part: aiconnect.ContentPart) {
+    match part {
+        .Text(t) => {
+            w.begin_object()
+            w.field_str("text", t)
+            w.end_object()
+        }
+        .ImageBase64 { media_type, data } => {
+            w.begin_object()
+            w.key("inlineData")
+            w.begin_object()
+            w.field_str("mimeType", media_type)
+            w.field_str("data", data)
+            w.end_object()
+            w.end_object()
+        }
+        .ToolCall(tc) => {
+            w.begin_object()
+            w.key("functionCall")
+            w.begin_object()
+            w.field_str("name", tc.name)
+            aiconnect.json.write_raw_or_empty_obj(mut w, "args", tc.arguments_json)
+            w.end_object()
+            w.end_object()
+        }
+        .ToolResult { name, content, is_error, .. } => {
+            w.begin_object()
+            w.key("functionResponse")
+            w.begin_object()
+            w.field_str("name", name)
+            w.key("response")
+            w.begin_object()
+            w.field_str(if is_error { "error" } else { "result" }, content)
+            w.end_object()
+            w.end_object()
+            w.end_object()
+        }
+        _ => ()
+    }
+}
+
+priv fn write_google_contents(mut w: std.json.Writer, msgs: Vec<aiconnect.Message>) {
     w.key("contents")
     w.begin_array()
     for i in 0..msgs.len() {
         let m = msgs[i]
         if m.role == .System { continue }
-        let role_str = if m.role == .Assistant { "model" } else { "user" }
         w.begin_object()
-        w.field_str("role", role_str)
+        w.field_str("role", if m.role == .Assistant { "model" } else { "user" })
         w.key("parts")
         w.begin_array()
         for j in 0..m.parts.len() {
-            match m.parts[j] {
-                .Text(t) => {
-                    w.begin_object()
-                    w.field_str("text", t)
-                    w.end_object()
-                }
-                .ImageBase64 { media_type, data } => {
-                    w.begin_object()
-                    w.key("inlineData")
-                    w.begin_object()
-                    w.field_str("mimeType", media_type)
-                    w.field_str("data", data)
-                    w.end_object()
-                    w.end_object()
-                }
-                .ToolCall(tc) => {
-                    w.begin_object()
-                    w.key("functionCall")
-                    w.begin_object()
-                    w.field_str("name", tc.name)
-                    aiconnect.json.write_raw_or_empty_obj(mut w, "args", tc.arguments_json)
-                    w.end_object()
-                    w.end_object()
-                }
-                .ToolResult { name, content, is_error, .. } => {
-                    w.begin_object()
-                    w.key("functionResponse")
-                    w.begin_object()
-                    w.field_str("name", name)
-                    w.key("response")
-                    w.begin_object()
-                    if is_error {
-                        w.field_str("error", content)
-                    } else {
-                        w.field_str("result", content)
-                    }
-                    w.end_object()
-                    w.end_object()
-                    w.end_object()
-                }
-                _ => ()
-            }
+            write_google_part(mut w, m.parts[j])
         }
         w.end_array()
         w.end_object()
     }
     w.end_array()
+}
 
-    if !req.tools.is_empty() {
-        w.key("tools")
-        w.begin_array()
+priv fn write_google_tools(mut w: std.json.Writer, tools: Vec<aiconnect.ToolDef>) {
+    if tools.is_empty() { return }
+    w.key("tools")
+    w.begin_array()
+    w.begin_object()
+    w.key("functionDeclarations")
+    w.begin_array()
+    for i in 0..tools.len() {
+        let td = tools[i]
         w.begin_object()
-        w.key("functionDeclarations")
-        w.begin_array()
-        for i in 0..req.tools.len() {
-            let td = req.tools[i]
-            w.begin_object()
-            w.field_str("name", td.name)
-            w.field_str("description", td.description)
-            let parsed = try std.json.Value.parse(td.parameters_json)
-            match parsed {
-                .Ok(sv) => {
-                    let clean = aiconnect.json.normalize_schema_google(sv)
-                    aiconnect.json.write_raw_or_empty_obj(mut w, "parameters", std.json.Value.encode(clean))
-                }
-                .Err(_) => aiconnect.json.write_raw_or_empty_obj(mut w, "parameters", "{}")
-            }
-            w.end_object()
+        w.field_str("name", td.name)
+        w.field_str("description", td.description)
+        let params_json = match try std.json.Value.parse(td.parameters_json) {
+            .Ok(sv) => std.json.Value.encode(aiconnect.json.normalize_schema_google(sv))
+            .Err(_) => "{}"
         }
-        w.end_array()
-        w.end_object()
-        w.end_array()
-    }
-    if req.tool_choice is .Some(tc) {
-        w.key("toolConfig")
-        w.begin_object()
-        w.key("functionCallingConfig")
-        w.begin_object()
-        match tc {
-            .Auto => w.field_str("mode", "AUTO")
-            .None => w.field_str("mode", "NONE")
-            .Required => w.field_str("mode", "ANY")
-            .Named(name) => {
-                w.field_str("mode", "ANY")
-                w.key("allowedFunctionNames")
-                w.begin_array()
-                w.str(name)
-                w.end_array()
-            }
-        }
-        w.end_object()
+        aiconnect.json.write_raw_or_empty_obj(mut w, "parameters", params_json)
         w.end_object()
     }
+    w.end_array()
+    w.end_object()
+    w.end_array()
+}
 
+priv fn write_google_tool_choice(mut w: std.json.Writer, choice: Option<aiconnect.ToolChoice>) {
+    let .Some(tc) = choice else { return }
+    w.key("toolConfig")
+    w.begin_object()
+    w.key("functionCallingConfig")
+    w.begin_object()
+    match tc {
+        .Auto => w.field_str("mode", "AUTO")
+        .None => w.field_str("mode", "NONE")
+        .Required => w.field_str("mode", "ANY")
+        .Named(name) => {
+            w.field_str("mode", "ANY")
+            w.key("allowedFunctionNames")
+            w.begin_array()
+            w.str(name)
+            w.end_array()
+        }
+    }
+    w.end_object()
+    w.end_object()
+}
+
+priv fn write_google_generation_config(
+    mut w: std.json.Writer,
+    model: str,
+    caps: aiconnect.ModelCapabilities,
+    req: aiconnect.GenerateRequest,
+) {
+    let emit_thinking = should_emit_thinking_config(model, caps, req.reasoning_effort)
     let has_gen = req.temperature.is_some()
         || req.max_tokens.is_some()
         || !req.stop_sequences.is_empty()
         || req.json_mode
         || req.response_schema.is_some()
-        || !req.reasoning_effort.is_empty()
-    if has_gen {
-        w.key("generationConfig")
-        w.begin_object()
-        if req.temperature is .Some(t) {
-            w.field_f64("temperature", t)
+        || emit_thinking
+    if !has_gen { return }
+    w.key("generationConfig")
+    w.begin_object()
+    if req.temperature is .Some(t) { w.field_f64("temperature", t) }
+    if req.max_tokens is .Some(mt) { w.field_u64("maxOutputTokens", mt) }
+    if !req.stop_sequences.is_empty() {
+        aiconnect.json.write_str_array_field(mut w, "stopSequences", req.stop_sequences)
+    }
+    if req.response_schema is .Some(rs) {
+        w.field_str("responseMimeType", "application/json")
+        if (try std.json.Value.parse(rs.schema_json)) is .Ok(sv) {
+            let clean = aiconnect.json.normalize_schema_google(sv)
+            aiconnect.json.write_raw_or_empty_obj(mut w, "responseSchema", std.json.Value.encode(clean))
         }
-        if req.max_tokens is .Some(mt) {
-            w.field_u64("maxOutputTokens", mt)
-        }
-        if !req.stop_sequences.is_empty() {
-            w.key("stopSequences")
-            w.begin_array()
-            for i in 0..req.stop_sequences.len() {
-                w.str(req.stop_sequences[i])
-            }
-            w.end_array()
-        }
-        if req.response_schema is .Some(rs) {
-            w.field_str("responseMimeType", "application/json")
-            let parsed = try std.json.Value.parse(rs.schema_json)
-            if parsed is .Ok(sv) {
-                let clean = aiconnect.json.normalize_schema_google(sv)
-                aiconnect.json.write_raw_or_empty_obj(mut w, "responseSchema", std.json.Value.encode(clean))
-            }
-        } else if req.json_mode {
-            w.field_str("responseMimeType", "application/json")
-        }
-        if !req.reasoning_effort.is_empty() {
-            w.key("thinkingConfig")
-            w.begin_object()
-            w.field_str("thinkingLevel", req.reasoning_effort)
-            w.end_object()
-        }
-        w.end_object()
+    } else if req.json_mode {
+        w.field_str("responseMimeType", "application/json")
+    }
+    if emit_thinking {
+        write_thinking_config(mut w, model, req.reasoning_effort)
     }
     w.end_object()
-    w.finish()
+}
+
+priv fn gemini_thinking_budget(effort: str) -> Option<u64> {
+    match aiconnect.lower_ascii(effort.trim()) {
+        "none" | "off" | "minimal" => .Some(0u64)
+        "low" => .Some(1_024u64)
+        "medium" => .Some(4_096u64)
+        "high" => .Some(8_192u64)
+        _ => .None
+    }
+}
+
+priv fn gemini_thinking_level(effort: str) -> Option<str> {
+    match aiconnect.lower_ascii(effort.trim()) {
+        "none" | "off" | "minimal" => .Some("minimal")
+        "low" => .Some("low")
+        "medium" => .Some("medium")
+        "high" => .Some("high")
+        _ => .None
+    }
+}
+
+priv fn should_emit_thinking_config(
+    model: str,
+    caps: aiconnect.ModelCapabilities,
+    effort: str,
+) -> bool {
+    if !caps.reasoning || effort.trim().is_empty() {
+        return false
+    }
+    let lower_model = aiconnect.lower_ascii(model.trim())
+    if lower_model.contains("gemini-2.5") {
+        return gemini_thinking_budget(effort).is_some()
+    }
+    if lower_model.contains("gemini-3") {
+        return gemini_thinking_level(effort).is_some()
+    }
+    false
+}
+
+priv fn write_thinking_config(mut w: std.json.Writer, model: str, effort: str) {
+    let lower_model = aiconnect.lower_ascii(model.trim())
+    if lower_model.contains("gemini-2.5") {
+        if gemini_thinking_budget(effort) is .Some(budget) {
+            w.key("thinkingConfig")
+            w.begin_object()
+            w.field_u64("thinkingBudget", budget)
+            w.end_object()
+        }
+    } else if lower_model.contains("gemini-3") {
+        if gemini_thinking_level(effort) is .Some(level) {
+            w.key("thinkingConfig")
+            w.begin_object()
+            w.field_str("thinkingLevel", level)
+            w.end_object()
+        }
+    }
+}
+
+priv fn check_prompt_feedback_block(val: std.json.Value, raw_body: str) -> Option<aiconnect.AiError> {
+    let .Some(pf) = val.get_view("promptFeedback") else { return .None }
+    let .Some(reason) = aiconnect.json.get_str(pf, "blockReason") else { return .None }
+    if reason.trim().is_empty() {
+        return .None
+    }
+    .Some(.GenerationBlocked { reason: .ContentFilter, raw: raw_body.clone() })
 }
 
 pub fn decode_response(raw_body: str, model: str) -> Result<aiconnect.GenerateResponse, aiconnect.AiError> {
@@ -184,42 +258,58 @@ pub fn decode_response(raw_body: str, model: str) -> Result<aiconnect.GenerateRe
             raw: raw_body.clone(),
         })
     }
+    decode_response_value(val, raw_body, model)
+}
+
+priv fn decode_candidate_parts(
+    first: std.json.Value,
+    mut text_buf: std.text.Builder,
+    mut reasoning_buf: std.text.Builder,
+    mut tool_calls: Vec<aiconnect.ToolCall>,
+) {
+    let .Some(c) = first.get_view("content") else { return }
+    let .Some(parts) = c.get_view("parts") else { return }
+    let n = parts.len()
+    for i in 0..n {
+        let .Some(part) = parts.at_view(i) else { continue }
+        let is_thought = aiconnect.json.get_bool(part, "thought") ?? false
+        if aiconnect.json.get_str(part, "text") is .Some(t) {
+            if is_thought { reasoning_buf.push_str(t) } else { text_buf.push_str(t) }
+        }
+        if part.get_view("functionCall") is .Some(fc) {
+            let name = aiconnect.json.get_str(fc, "name") ?? ""
+            let args = match fc.get_view("args") {
+                .Some(a) => std.json.Value.encode(a)
+                .None => "{}"
+            }
+            let id = aiconnect.json.get_str(fc, "id") ?? "gemini_call_${tool_calls.len()}"
+            tool_calls.push(aiconnect.ToolCall { id, name, arguments_json: args })
+        }
+    }
+}
+
+priv fn decode_response_value(
+    val: std.json.Value,
+    raw_body: str,
+    model: str,
+) -> Result<aiconnect.GenerateResponse, aiconnect.AiError> {
     let .Some(candidates) = val.get_view("candidates") else {
+        if check_prompt_feedback_block(val, raw_body) is .Some(blocked) {
+            return .Err(blocked)
+        }
         return .Err(.InvalidResponse { message: "gemini response missing candidates", raw: raw_body.clone() })
     }
     let .Some(first) = candidates.at_view(0) else {
+        if check_prompt_feedback_block(val, raw_body) is .Some(blocked) {
+            return .Err(blocked)
+        }
         return .Err(.InvalidResponse { message: "gemini response candidates array is empty", raw: raw_body.clone() })
     }
     let finish = aiconnect.json.get_str(first, "finishReason") ?? ""
     let text_buf = std.text.Builder.new()
     let reasoning_buf = std.text.Builder.new()
     let tool_calls: Vec<aiconnect.ToolCall> = []
-    if first.get_view("content") is .Some(c) {
-        if c.get_view("parts") is .Some(parts) {
-            let n = parts.len()
-            for i in 0..n {
-                if parts.at_view(i) is .Some(part) {
-                    let is_thought = aiconnect.json.get_bool(part, "thought") ?? false
-                    if aiconnect.json.get_str(part, "text") is .Some(t) {
-                        if is_thought {
-                            reasoning_buf.push_str(t)
-                        } else {
-                            text_buf.push_str(t)
-                        }
-                    }
-                    if part.get_view("functionCall") is .Some(fc) {
-                        let name = aiconnect.json.get_str(fc, "name") ?? ""
-                        let args = match fc.get_view("args") {
-                            .Some(a) => std.json.Value.encode(a)
-                            .None => "{}"
-                        }
-                        let id = aiconnect.json.get_str(fc, "id") ?? "gemini_call_${tool_calls.len()}"
-                        tool_calls.push(aiconnect.ToolCall { id, name, arguments_json: args })
-                    }
-                }
-            }
-        }
-    }
+    decode_candidate_parts(first, mut text_buf, mut reasoning_buf, mut tool_calls)
     let usage = match val.get_view("usageMetadata") {
         .Some(u) => decode_usage(u)
         .None => aiconnect.Usage {}
@@ -252,13 +342,38 @@ pub fn decode_response(raw_body: str, model: str) -> Result<aiconnect.GenerateRe
     })
 }
 
-/// Decode one Gemini SSE event incrementally, appending normalized events into `out`.
-pub fn decode_sse_frame(ev: http.SseEvent, mut out: Vec<aiconnect.StreamEvent>) -> bool {
+/// Decode one Gemini SSE event incrementally, maintaining a monotonic tool-call index across frames.
+/// Continues reading after `finishReason` so trailing `usageMetadata` frames are not dropped.
+pub fn decode_sse_frame_indexed(
+    ev: http.SseEvent,
+    mut tool_index: u64,
+    mut out: Vec<aiconnect.StreamEvent>,
+) -> bool {
     let data = ev.data.trim()
     if data.is_empty() {
         return false
     }
-    match decode_response(data, "") {
+    let val = match try std.json.Value.parse(data) {
+        .Ok(v) => v
+        .Err(bad) => {
+            out.push(.Error("invalid gemini sse json at offset ${bad.at}"))
+            return true
+        }
+    }
+    let has_candidate = match val.get_view("candidates") {
+        .Some(c) => c.len() > 0u64
+        .None => false
+    }
+    if !has_candidate && check_prompt_feedback_block(val, data) is .None {
+        if val.get_view("usageMetadata") is .Some(u) {
+            let usage = decode_usage(u)
+            if usage.total_tokens > 0 || usage.input_tokens > 0 || usage.output_tokens > 0 {
+                out.push(.UsageUpdate(usage))
+            }
+            return false
+        }
+    }
+    match decode_response_value(val, data, "") {
         .Ok(resp) => {
             if !resp.reasoning.is_empty() {
                 out.push(.ReasoningDelta(resp.reasoning))
@@ -268,8 +383,10 @@ pub fn decode_sse_frame(ev: http.SseEvent, mut out: Vec<aiconnect.StreamEvent>) 
             }
             for i in 0..resp.tool_calls.len() {
                 let tc = resp.tool_calls[i]
+                let idx = tool_index
+                tool_index += 1u64
                 out.push(.ToolCallDelta {
-                    index: i,
+                    index: idx,
                     id: tc.id.clone(),
                     name: tc.name.clone(),
                     arguments_delta: tc.arguments_json.clone(),
@@ -280,7 +397,6 @@ pub fn decode_sse_frame(ev: http.SseEvent, mut out: Vec<aiconnect.StreamEvent>) 
             }
             if resp.finish_reason != .Unknown {
                 out.push(.Done(resp.finish_reason))
-                return true
             }
             false
         }
@@ -289,6 +405,12 @@ pub fn decode_sse_frame(ev: http.SseEvent, mut out: Vec<aiconnect.StreamEvent>) 
             true
         }
     }
+}
+
+/// Decode one Gemini SSE event incrementally, appending normalized events into `out`.
+pub fn decode_sse_frame(ev: http.SseEvent, mut out: Vec<aiconnect.StreamEvent>) -> bool {
+    let idx: u64 = 0u64
+    decode_sse_frame_indexed(ev, mut idx, mut out)
 }
 
 priv fn decode_usage(u: std.json.Value) -> aiconnect.Usage {

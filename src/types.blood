@@ -102,13 +102,28 @@ pub struct ModelCapabilities {
     pub use_max_completion_tokens: bool = false,
 }
 
+/// Return true when `effort` enables reasoning/thinking (non-empty and not `"none"` or `"off"`).
+pub fn is_active_reasoning_effort(effort: str) -> bool {
+    let lower = lower_ascii(effort.trim())
+    !lower.is_empty() && lower != "none" && lower != "off"
+}
+
 /// Return true for OpenAI reasoning model families that reject `temperature` and `max_tokens`.
 pub fn is_openai_reasoning_model(model: str) -> bool {
     let lower = lower_ascii(model.trim())
-    let slash_opt: Option<u64> = try lower.find("/")
-    let id = match slash_opt {
-        .Some(idx) => if idx + 1 < lower.len() { lower[idx + 1..lower.len()].clone() } else { lower }
-        .None => lower
+    let id = lower
+    loop {
+        let slash_opt: Option<u64> = try id.find("/")
+        match slash_opt {
+            .Some(idx) => {
+                if idx + 1 < id.len() {
+                    id = id[idx + 1..id.len()].clone()
+                } else {
+                    break
+                }
+            }
+            .None => break
+        }
     }
     id.starts_with("o1") || id.starts_with("o3") || id.starts_with("o4") || id.starts_with("gpt-5")
 }
@@ -117,7 +132,7 @@ pub fn is_openai_reasoning_model(model: str) -> bool {
 pub fn ModelCapabilities.for_model(provider: ProviderKind, model: str) -> ModelCapabilities {
     match provider {
         .OpenAI | .OpenRouter | .Compat => {
-            if (provider == .OpenAI || provider == .OpenRouter) && is_openai_reasoning_model(model) {
+            if is_openai_reasoning_model(model) {
                 ModelCapabilities {
                     tools: true,
                     structured_output: true,
@@ -184,6 +199,9 @@ pub struct Model {
     pub base_url: str = "",
     pub api_key: str = "",
     pub timeout_ms: u64 = 75_000,
+    pub headers_timeout_ms: u64 = 0,
+    pub idle_timeout_ms: u64 = 0,
+    pub total_deadline_ms: u64 = 0,
     pub max_retries: u64 = 2,
     pub retry_base_ms: u64 = 700,
     pub max_retry_ms: u64 = 4_000,
@@ -221,6 +239,21 @@ pub fn ModelBuilder.with_base_url(move b: ModelBuilder, base_url: str) -> ModelB
 
 pub fn ModelBuilder.with_timeout_ms(move b: ModelBuilder, timeout_ms: u64) -> ModelBuilder {
     b.inner.timeout_ms = timeout_ms
+    move b
+}
+
+pub fn ModelBuilder.with_headers_timeout_ms(move b: ModelBuilder, headers_timeout_ms: u64) -> ModelBuilder {
+    b.inner.headers_timeout_ms = headers_timeout_ms
+    move b
+}
+
+pub fn ModelBuilder.with_idle_timeout_ms(move b: ModelBuilder, idle_timeout_ms: u64) -> ModelBuilder {
+    b.inner.idle_timeout_ms = idle_timeout_ms
+    move b
+}
+
+pub fn ModelBuilder.with_total_deadline_ms(move b: ModelBuilder, total_deadline_ms: u64) -> ModelBuilder {
+    b.inner.total_deadline_ms = total_deadline_ms
     move b
 }
 
@@ -337,6 +370,21 @@ pub fn Model.with_base_url(move m: Model, base_url: str) -> Model {
 
 pub fn Model.with_timeout_ms(move m: Model, timeout_ms: u64) -> Model {
     m.timeout_ms = timeout_ms
+    move m
+}
+
+pub fn Model.with_headers_timeout_ms(move m: Model, headers_timeout_ms: u64) -> Model {
+    m.headers_timeout_ms = headers_timeout_ms
+    move m
+}
+
+pub fn Model.with_idle_timeout_ms(move m: Model, idle_timeout_ms: u64) -> Model {
+    m.idle_timeout_ms = idle_timeout_ms
+    move m
+}
+
+pub fn Model.with_total_deadline_ms(move m: Model, total_deadline_ms: u64) -> Model {
+    m.total_deadline_ms = total_deadline_ms
     move m
 }
 
@@ -567,6 +615,8 @@ pub struct GenerateRequest {
     pub response_schema: Option<ResponseSchema> = .None,
     pub reasoning_effort: str = "",
     pub prompt_caching: bool = false,
+    pub prompt_cache_key: str = "",
+    pub prompt_caching_system_only: bool = false,
     pub tools: Vec<ToolDef> = [],
     pub tool_choice: Option<ToolChoice> = .None,
     pub repair_prompt: str = "",
@@ -643,6 +693,16 @@ pub fn GenerateRequest.with_reasoning_effort(move r: GenerateRequest, effort: st
 
 pub fn GenerateRequest.with_prompt_caching(move r: GenerateRequest, enabled: bool) -> GenerateRequest {
     r.prompt_caching = enabled
+    move r
+}
+
+pub fn GenerateRequest.with_prompt_cache_key(move r: GenerateRequest, key: str) -> GenerateRequest {
+    r.prompt_cache_key = key.trim().clone()
+    move r
+}
+
+pub fn GenerateRequest.with_prompt_caching_system_only(move r: GenerateRequest, enabled: bool) -> GenerateRequest {
+    r.prompt_caching_system_only = enabled
     move r
 }
 
@@ -734,10 +794,15 @@ pub struct GenerateResponse {
 }
 
 /// Build the assistant `Message` representing a generation response for multi-turn replay.
-pub fn build_assistant_message(reasoning: str, text: str, tool_calls: Vec<ToolCall>) -> Message {
+pub fn build_assistant_message(
+    reasoning: str,
+    text: str,
+    tool_calls: Vec<ToolCall>,
+    reasoning_signature: str = "",
+) -> Message {
     let parts: Vec<ContentPart> = []
     if !reasoning.is_empty() {
-        parts.push(.Reasoning { text: reasoning.clone(), signature: "" })
+        parts.push(.Reasoning { text: reasoning.clone(), signature: reasoning_signature.clone() })
     }
     if !text.is_empty() {
         parts.push(.Text(text.clone()))
@@ -753,6 +818,7 @@ pub fn build_assistant_message(reasoning: str, text: str, tool_calls: Vec<ToolCa
 pub enum StreamEvent {
     TextDelta(str),
     ReasoningDelta(str),
+    ReasoningSignatureDelta(str),
     ToolCallDelta { index: u64, id: str, name: str, arguments_delta: str },
     UsageUpdate(Usage),
     Done(FinishReason),
@@ -864,7 +930,11 @@ pub struct DecisionConfig {
     pub model: str = "",
     pub timeout_ms: u64 = 6_000,
     pub max_retries: u64 = 1,
+    pub retry_base_ms: u64 = 300,
     pub max_retry_ms: u64 = 1_200,
+    pub max_tokens: Option<u64> = .None,
+    pub fallback_on_decode_error: bool = false,
+    pub prompt_cache_key: str = "",
     pub reasoning_effort: str = "",
     pub instructions_override: str = "",
     pub system_override: str = "",

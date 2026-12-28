@@ -25,6 +25,11 @@ pub fn encode_request(model: str, req: aiconnect.GenerateRequest, stream: bool) 
         w.field_str("format", "json")
     }
     aiconnect.write_function_tools_field(mut w, req.tools)
+    match aiconnect.lower_ascii(req.reasoning_effort.trim()) {
+        "none" | "off" => w.field_bool("think", false)
+        "low" | "medium" | "high" => w.field_bool("think", true)
+        _ => ()
+    }
     if req.temperature.is_some() || req.max_tokens.is_some() || !req.stop_sequences.is_empty() {
         w.key("options")
         w.begin_object()

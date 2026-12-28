@@ -44,11 +44,11 @@ pub shareable service AiStubCtrl {
 }
 
 priv linear struct LiveSlot {
-    live: bool,
-    gen: u64,
-    in_use: bool,
     body: Option<http.BodyHandle>,
     provider: ProviderKind,
+    forced_tool: str,
+    forced_tool_idx: i64,
+    next_tool_idx: u64,
     sse: http.SseParser,
     framer: std.json.Framer,
     chunk_buf: Vec<u8>,
@@ -59,35 +59,24 @@ priv linear struct LiveSlot {
     done: bool,
 }
 
-priv fn placeholder_live_slot(gen: u64, live: bool, in_use: bool) -> LiveSlot {
-    LiveSlot {
-        live,
-        gen,
-        in_use,
-        body: .None,
-        provider: .OpenAI,
-        sse: http.SseParser.new(),
-        framer: std.json.Framer.new(),
-        chunk_buf: [],
-        chunk_pos: 0u64,
-        pending: [],
-        pending_pos: 0u64,
-        eof: true,
-        done: true,
-    }
+priv linear struct LiveSlotEntry {
+    live: bool,
+    gen: u64,
+    in_use: bool,
+    slot: Option<LiveSlot>,
 }
 
-priv fn empty_live_slot(gen: u64) -> LiveSlot {
-    placeholder_live_slot(gen, false, false)
-}
-
-priv fn new_live_slot(gen: u64, provider: ProviderKind, move body: http.BodyHandle) -> LiveSlot {
+priv fn new_live_slot(
+    provider: ProviderKind,
+    forced_tool: str,
+    move body: http.BodyHandle,
+) -> LiveSlot {
     LiveSlot {
-        live: true,
-        gen,
-        in_use: false,
         body: .Some(move body),
         provider,
+        forced_tool: forced_tool.clone(),
+        forced_tool_idx: -1i64,
+        next_tool_idx: 0u64,
         sse: http.SseParser.new(),
         framer: std.json.Framer.new(),
         chunk_buf: [],
@@ -107,10 +96,17 @@ priv fn close_live_slot(move slot: LiveSlot) needs { http.Client } {
     }
 }
 
+priv fn close_slot_opt(move slot_opt: Option<LiveSlot>) needs { http.Client } {
+    match move slot_opt {
+        .Some(slot) => close_live_slot(move slot)
+        .None => ()
+    }
+}
+
 priv linear struct LiveState {
     issuer: u64,
     next_gen: u64,
-    slots: Vec<LiveSlot>,
+    slots: Vec<LiveSlotEntry>,
 }
 
 priv fn next_issuer_id() -> u64 {
@@ -122,15 +118,16 @@ priv fn live_state_new() -> std.sync.Shared<std.sync.Mutex<LiveState>> {
     std.sync.Shared.new_mutex<LiveState>(LiveState {
         issuer: next_issuer_id(),
         next_gen: 1u64,
-        slots: Vec.new_linear<LiveSlot>(),
+        slots: Vec.new_linear<LiveSlotEntry>(),
     })
 }
 
 priv fn live_state_shutdown(move store: std.sync.Shared<std.sync.Mutex<LiveState>>) needs { http.Client } {
     std.sync.Shared.release_mutex_with<LiveState>(move store, |move st: LiveState| {
         let LiveState { slots, .. } = move st
-        Vec.drain_with<LiveSlot>(move slots, |move slot: LiveSlot| {
-            close_live_slot(move slot)
+        Vec.drain_with<LiveSlotEntry>(move slots, |move entry: LiveSlotEntry| {
+            let LiveSlotEntry { slot, .. } = move entry
+            close_slot_opt(move slot)
         })
     })
 }
@@ -138,6 +135,7 @@ priv fn live_state_shutdown(move store: std.sync.Shared<std.sync.Mutex<LiveState
 priv fn live_insert_slot(
     store: view std.sync.Shared<std.sync.Mutex<LiveState>>,
     provider: ProviderKind,
+    forced_tool: str,
     move body: http.BodyHandle,
 ) -> StreamHandle needs { http.Client } {
     let (issuer, idx, gen, leftover) = std.sync.Shared.with_mutex<LiveState, (u64, u64, u64, Option<LiveSlot>)>(
@@ -145,22 +143,27 @@ priv fn live_insert_slot(
         |mut st: LiveState| -> (u64, u64, u64, Option<LiveSlot>) {
             let gen = st.next_gen
             st.next_gen += 1u64
-            let slot = new_live_slot(gen, provider, move body)
+            let slot = new_live_slot(provider, forced_tool, move body)
             for i in 0..st.slots.len() {
                 if !st.slots[i].live && !st.slots[i].in_use {
-                    let prev = std.mem.replace(mut st.slots[i], move slot)
-                    return (st.issuer, i, gen, .Some(move prev))
+                    st.slots[i].live = true
+                    st.slots[i].gen = gen
+                    st.slots[i].in_use = false
+                    let prev = std.mem.replace(mut st.slots[i].slot, .Some(move slot))
+                    return (st.issuer, i, gen, move prev)
                 }
             }
             let idx = st.slots.len()
-            Vec.push_linear<LiveSlot>(mut st.slots, move slot)
+            Vec.push_linear<LiveSlotEntry>(mut st.slots, LiveSlotEntry {
+                live: true,
+                gen,
+                in_use: false,
+                slot: .Some(move slot),
+            })
             (st.issuer, idx, gen, .None)
         },
     )
-    match move leftover {
-        .Some(old) => close_live_slot(move old)
-        .None => ()
-    }
+    close_slot_opt(move leftover)
     StreamHandle { is_stub: false, issuer, slot: idx, gen }
 }
 
@@ -179,8 +182,8 @@ priv fn live_checkout_slot(
             if !st.slots[idx].live || st.slots[idx].gen != gen || st.slots[idx].in_use {
                 return .None
             }
-            let taken = std.mem.replace(mut st.slots[idx], placeholder_live_slot(gen, true, true))
-            .Some(move taken)
+            st.slots[idx].in_use = true
+            std.mem.replace(mut st.slots[idx].slot, .None)
         },
     )
 }
@@ -196,14 +199,11 @@ priv fn live_checkin_slot(
             if idx >= st.slots.len() {
                 return .Some(move slot)
             }
-            let prev = std.mem.replace(mut st.slots[idx], move slot)
-            .Some(move prev)
+            st.slots[idx].in_use = false
+            std.mem.replace(mut st.slots[idx].slot, .Some(move slot))
         },
     )
-    match move leftover {
-        .Some(old) => close_live_slot(move old)
-        .None => ()
-    }
+    close_slot_opt(move leftover)
 }
 
 priv fn live_release_slot(
@@ -221,14 +221,13 @@ priv fn live_release_slot(
             if !st.slots[idx].live || st.slots[idx].gen != gen {
                 return .None
             }
-            let prev = std.mem.replace(mut st.slots[idx], empty_live_slot(0u64))
-            .Some(move prev)
+            st.slots[idx].live = false
+            st.slots[idx].in_use = false
+            st.slots[idx].gen = 0u64
+            std.mem.replace(mut st.slots[idx].slot, .None)
         },
     )
-    match move taken {
-        .Some(old) => close_live_slot(move old)
-        .None => ()
-    }
+    close_slot_opt(move taken)
 }
 
 priv struct StubState {
@@ -288,7 +287,7 @@ priv fn encode_provider_request(
         }
         .Google => (
             aiconnect.google.generate_endpoint(base, model_id, stream),
-            aiconnect.google.encode_request(req),
+            aiconnect.google.encode_request(model_id, caps, req),
             "",
         )
         .Ollama => (
@@ -326,8 +325,17 @@ priv fn decode_sse_chunk(mut slot: LiveSlot, bytes: [u8]) -> () fails { AiError 
         let .Some(sse_ev) = ev_opt else { break }
         let ended = match slot.provider {
             .OpenAI | .OpenRouter | .Compat => aiconnect.openai.decode_sse_frame(sse_ev, mut slot.pending)
-            .Anthropic => aiconnect.anthropic.decode_sse_frame(sse_ev, mut slot.pending)
-            .Google => aiconnect.google.decode_sse_frame(sse_ev, mut slot.pending)
+            .Anthropic => aiconnect.anthropic.decode_sse_frame_with_schema(
+                sse_ev,
+                slot.forced_tool,
+                mut slot.forced_tool_idx,
+                mut slot.pending,
+            )
+            .Google => aiconnect.google.decode_sse_frame_indexed(
+                sse_ev,
+                mut slot.next_tool_idx,
+                mut slot.pending,
+            )
             .Ollama => false
         }
         if ended {
@@ -469,13 +477,19 @@ pub layer Ai.Live: Ai needs { http.Client, std.sys.Clock } {
         validate_request(model, req, false)?
         let model_id = resolve_model_id(model, req)
         let (url, body, forced_tool) = encode_provider_request(model, model_id, req, false)
-        let (raw_body, attempts) = aiconnect.transport.post_json_with_retry(
+        let timeouts = aiconnect.transport.TimeoutConfig {
+            timeout_ms: model.timeout_ms,
+            headers_timeout_ms: model.headers_timeout_ms,
+            idle_timeout_ms: model.idle_timeout_ms,
+            total_deadline_ms: model.total_deadline_ms,
+        }
+        let (raw_body, attempts) = aiconnect.transport.post_json_with_retry_cfg(
             url,
             body,
             model.provider,
             model.api_key,
             model.default_headers,
-            model.timeout_ms,
+            timeouts,
             model.max_retries,
             model.retry_base_ms,
             model.max_retry_ms,
@@ -499,20 +513,26 @@ pub layer Ai.Live: Ai needs { http.Client, std.sys.Clock } {
     fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
         validate_request(model, req, true)?
         let model_id = resolve_model_id(model, req)
-        let (url, body, _) = encode_provider_request(model, model_id, req, true)
-        let (opened, _) = aiconnect.transport.open_stream_with_retry(
+        let (url, body, forced_tool) = encode_provider_request(model, model_id, req, true)
+        let timeouts = aiconnect.transport.TimeoutConfig {
+            timeout_ms: model.timeout_ms,
+            headers_timeout_ms: model.headers_timeout_ms,
+            idle_timeout_ms: model.idle_timeout_ms,
+            total_deadline_ms: model.total_deadline_ms,
+        }
+        let (opened, _) = aiconnect.transport.open_stream_with_retry_cfg(
             url,
             body,
             model.provider,
             model.api_key,
             model.default_headers,
-            model.timeout_ms,
+            timeouts,
             model.max_retries,
             model.retry_base_ms,
             model.max_retry_ms,
         )?
         let (_, _, bh) = http.OpenedResponse.into_parts(move opened)
-        live_insert_slot(store, model.provider, move bh)
+        live_insert_slot(store, model.provider, forced_tool, move bh)
     }
 
     fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
@@ -536,6 +556,19 @@ pub layer Ai.Live: Ai needs { http.Client, std.sys.Clock } {
     }
 }
 
+priv fn adapt_request_for_backup(backup: Model, req: GenerateRequest) -> GenerateRequest {
+    let fb_req = req.clone()
+    fb_req.model_override = ""
+    if !backup.capabilities.temperature {
+        fb_req.temperature = .None
+    }
+    if !backup.capabilities.prompt_caching {
+        fb_req.prompt_caching = false
+        fb_req.prompt_caching_system_only = false
+    }
+    fb_req
+}
+
 /// Middleware layer that retries eligible failures against `backup`.
 pub layer Ai.Fallback(backup: Model): Ai needs { Ai } {
     fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
@@ -543,7 +576,8 @@ pub layer Ai.Fallback(backup: Model): Ai needs { Ai } {
             .Ok(resp) => move resp
             .Err(err) => {
                 if AiError.is_fallback_eligible(err) {
-                    let fb_resp = Ai.generate(backup, req)?
+                    let fb_req = adapt_request_for_backup(backup, req)
+                    let fb_resp = Ai.generate(backup, fb_req)?
                     fb_resp.used_fallback = true
                     move fb_resp
                 } else {
@@ -558,7 +592,8 @@ pub layer Ai.Fallback(backup: Model): Ai needs { Ai } {
             .Ok(h) => move h
             .Err(err) => {
                 if AiError.is_fallback_eligible(err) {
-                    let fb = Ai.open_stream(backup, req)?
+                    let fb_req = adapt_request_for_backup(backup, req)
+                    let fb = Ai.open_stream(backup, fb_req)?
                     fb.used_fallback = true
                     move fb
                 } else {
@@ -587,12 +622,16 @@ pub layer Ai.Log: Ai needs { Ai, std.Log, std.sys.Clock } {
             .Ok(resp) => {
                 let now = std.sys.Clock.now()
                 let elapsed_ms = if now >= start { (now - start) / 1_000_000u64 } else { 0u64 }
+                let logged_prov = if !resp.provider.is_empty() { resp.provider.clone() } else { prov }
+                let logged_model = if !resp.model.is_empty() { resp.model.clone() } else { model_id }
                 std.Log.info("aiconnect.generate", [
-                    .Str("provider", prov),
-                    .Str("model", model_id),
+                    .Str("provider", logged_prov),
+                    .Str("model", logged_model),
                     .Uint("attempts", resp.attempts),
                     .Uint("input_tokens", resp.usage.input_tokens),
                     .Uint("output_tokens", resp.usage.output_tokens),
+                    .Uint("cache_read_tokens", resp.usage.cache_read_tokens),
+                    .Uint("cache_write_tokens", resp.usage.cache_write_tokens),
                     .Uint("duration_ms", elapsed_ms),
                     .Bool("used_fallback", resp.used_fallback),
                 ])
@@ -684,12 +723,14 @@ pub layer Ai.Stub(move replies: Vec<StubReply>): Ai, AiStubCtrl {
             .Stream(evs) => {
                 let text_buf = std.text.Builder.new()
                 let reasoning_buf = std.text.Builder.new()
+                let reasoning_sig_buf = std.text.Builder.new()
                 let usage = Usage {}
                 let finish = FinishReason.Stop
                 for i in 0..evs.len() {
                     match evs[i] {
                         .TextDelta(d) => text_buf.push_str(d)
                         .ReasoningDelta(r) => reasoning_buf.push_str(r)
+                        .ReasoningSignatureDelta(sig) => reasoning_sig_buf.push_str(sig)
                         .UsageUpdate(u) => usage = u
                         .Done(fr) => finish = fr
                         .Error(msg) => fail AiError.StreamProtocol { message: msg.clone() }
@@ -698,10 +739,11 @@ pub layer Ai.Stub(move replies: Vec<StubReply>): Ai, AiStubCtrl {
                 }
                 let text = text_buf.finish()
                 let reasoning = reasoning_buf.finish()
+                let reasoning_sig = reasoning_sig_buf.finish()
                 GenerateResponse {
                     text: text.clone(),
                     reasoning: reasoning.clone(),
-                    response_messages: [build_assistant_message(reasoning, text, [])],
+                    response_messages: [build_assistant_message(reasoning, text, [], reasoning_sig)],
                     usage,
                     finish_reason: finish,
                     model: model_id,

@@ -2,25 +2,90 @@ namespace aiconnect.transport
 
 priv const ERROR_BODY_MAX_BYTES: u64 = 65_536u64
 
-/// Build an authenticated `http.ClientRequest` for the target provider.
-pub fn build_request(
+/// Per-request timeout budgets and overall retry deadline.
+/// `0` for `headers_timeout_ms`, `idle_timeout_ms`, or `total_deadline_ms` preserves defaults.
+@derive(Eq, Show, Copy)
+pub struct TimeoutConfig {
+    pub timeout_ms: u64 = 75_000,
+    pub headers_timeout_ms: u64 = 0,
+    pub idle_timeout_ms: u64 = 0,
+    pub total_deadline_ms: u64 = 0,
+}
+
+priv fn elapsed_ms_since(start_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= start_ns { (now_ns - start_ns) / 1_000_000u64 } else { 0u64 }
+}
+
+priv fn resolve_attempt_timeout(
+    cfg: TimeoutConfig,
+    attempt_limit_ms: u64,
+) -> http.ClientTimeout {
+    let total_ms = if attempt_limit_ms > 0u64 { attempt_limit_ms } else { 75_000u64 }
+    let connect_ms = std.num.min<u64>(10_000u64, total_ms)
+    let headers_ms = if cfg.headers_timeout_ms > 0u64 {
+        std.num.min<u64>(cfg.headers_timeout_ms, total_ms)
+    } else {
+        total_ms
+    }
+    let idle_ms = if cfg.idle_timeout_ms > 0u64 {
+        std.num.min<u64>(cfg.idle_timeout_ms, total_ms)
+    } else {
+        total_ms
+    }
+    http.ClientTimeout {
+        connect_ms,
+        headers_ms,
+        total_ms,
+        idle_ms,
+    }
+}
+
+priv fn remaining_deadline_ms(cfg: TimeoutConfig, start_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    if cfg.total_deadline_ms == 0u64 {
+        return .None
+    }
+    let elapsed = elapsed_ms_since(start_ns, std.sys.Clock.now())
+    if elapsed >= cfg.total_deadline_ms {
+        .Some(0u64)
+    } else {
+        .Some(cfg.total_deadline_ms - elapsed)
+    }
+}
+
+priv fn compute_attempt_budget_ms(cfg: TimeoutConfig, start_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    let base_total = if cfg.timeout_ms > 0u64 { cfg.timeout_ms } else { 75_000u64 }
+    match remaining_deadline_ms(cfg, start_ns) {
+        .Some(0u64) => .None
+        .Some(rem) => .Some(std.num.min<u64>(base_total, rem))
+        .None => .Some(base_total)
+    }
+}
+
+priv fn floor_char_boundary(s: str, max_bytes: u64) -> u64 {
+    if max_bytes >= s.len() {
+        return s.len()
+    }
+    let bytes = std.bytes.of_str(s)
+    let idx = max_bytes
+    while idx > 0u64 && (bytes[idx] & 0xC0u8) == 0x80u8 {
+        idx -= 1u64
+    }
+    idx
+}
+
+/// Build an authenticated `http.ClientRequest` with explicit timeout budgets.
+pub fn build_request_with_timeouts(
     url: str,
     body: str,
     provider: aiconnect.ProviderKind,
     api_key: str,
     extra_headers: Vec<(str, str)>,
-    timeout_ms: u64,
+    timeout: http.ClientTimeout,
     accept_sse: bool,
 ) -> http.ClientRequest fails { aiconnect.AiError } {
-    let connect_ms = std.num.min<u64>(10_000u64, if timeout_ms > 0 { timeout_ms } else { 10_000u64 })
     let req = http.ClientRequest.post(url)
         .with_json_body(body)
-        .with_timeout(http.ClientTimeout {
-            connect_ms,
-            headers_ms: timeout_ms,
-            total_ms: timeout_ms,
-            idle_ms: timeout_ms,
-        })
+        .with_timeout(timeout)
     if accept_sse {
         req = try { req.with_header("Accept", "text/event-stream")? } catch {
             _ => fail aiconnect.AiError.MissingConfig { message: "invalid Accept header" }
@@ -62,37 +127,57 @@ pub fn build_request(
     move req
 }
 
+/// Build an authenticated `http.ClientRequest` for the target provider.
+pub fn build_request(
+    url: str,
+    body: str,
+    provider: aiconnect.ProviderKind,
+    api_key: str,
+    extra_headers: Vec<(str, str)>,
+    timeout_ms: u64,
+    accept_sse: bool,
+) -> http.ClientRequest fails { aiconnect.AiError } {
+    let connect_ms = std.num.min<u64>(10_000u64, if timeout_ms > 0 { timeout_ms } else { 10_000u64 })
+    let timeout = http.ClientTimeout {
+        connect_ms,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+    build_request_with_timeouts(url, body, provider, api_key, extra_headers, timeout, accept_sse)?
+}
+
+priv fn first_non_empty_json_error(val: std.json.Value) -> Option<str> {
+    if val.get_view("error") is .Some(err_v) {
+        if aiconnect.json.get_str(err_v, "message") is .Some(m) {
+            if !m.trim().is_empty() { return .Some(m) }
+        }
+        if err_v.as_str() is .Some(m) {
+            if !m.trim().is_empty() { return .Some(m) }
+        }
+    }
+    if aiconnect.json.get_str(val, "message") is .Some(m) {
+        if !m.trim().is_empty() { return .Some(m) }
+    }
+    if aiconnect.json.get_str(val, "detail") is .Some(m) {
+        if !m.trim().is_empty() { return .Some(m) }
+    }
+    .None
+}
+
 /// Extract a concise error message from a JSON or plain-text HTTP error body.
 pub fn extract_error_message(body: str, status: u16) -> str {
     let trimmed = body.trim()
     if trimmed.is_empty() {
         return "HTTP $status"
     }
-    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(trimmed)
-    match parsed {
-        .Ok(val) => {
-            if val.get_view("error") is .Some(err_v) {
-                if aiconnect.json.get_str(err_v, "message") is .Some(m) {
-                    if !m.trim().is_empty() { return m }
-                }
-                if err_v.as_str() is .Some(m) {
-                    if !m.trim().is_empty() { return m }
-                }
-            }
-            if aiconnect.json.get_str(val, "message") is .Some(m) {
-                if !m.trim().is_empty() { return m }
-            }
-            if aiconnect.json.get_str(val, "detail") is .Some(m) {
-                if !m.trim().is_empty() { return m }
-            }
-            let cap = std.num.min<u64>(trimmed.len(), 200u64)
-            trimmed[0..cap].clone()
-        }
-        .Err(_) => {
-            let cap = std.num.min<u64>(trimmed.len(), 200u64)
-            trimmed[0..cap].clone()
+    if (try std.json.Value.parse(trimmed)) is .Ok(val) {
+        if first_non_empty_json_error(val) is .Some(msg) {
+            return msg
         }
     }
+    let cap = floor_char_boundary(trimmed, 200u64)
+    trimmed[0..cap].clone()
 }
 
 /// Classify a non-2xx HTTP response into `AiError.ContextOverflow` or `AiError.Http`.
@@ -149,6 +234,100 @@ pub fn classify_client_error(ce: http.ClientError) -> aiconnect.AiError {
     }
 }
 
+/// POST JSON with explicit timeout budgets and return total attempts even on error.
+pub fn post_json_with_retry_counted(
+    url: str,
+    body: str,
+    provider: aiconnect.ProviderKind,
+    api_key: str,
+    extra_headers: Vec<(str, str)>,
+    timeouts: TimeoutConfig,
+    max_retries: u64,
+    retry_base_ms: u64,
+    max_retry_ms: u64,
+) -> Result<(str, u64), (aiconnect.AiError, u64)> needs { http.Client, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let attempt: u64 = 0
+    loop {
+        let attempt_budget = match compute_attempt_budget_ms(timeouts, start_ns) {
+            .Some(b) => b
+            .None => return .Err((.Transport {
+                kind: "timeout",
+                message: "request deadline exceeded",
+                retryable: true,
+            }, attempt))
+        }
+        let req_timeout = resolve_attempt_timeout(timeouts, attempt_budget)
+        let req = match try build_request_with_timeouts(url, body, provider, api_key, extra_headers, req_timeout, false) {
+            .Ok(r) => move r
+            .Err(err) => return .Err((err, attempt))
+        }
+        let res = try http.Client.execute(req)
+        match res {
+            .Ok(resp) => {
+                let text = match try resp.text() {
+                    .Ok(t) => t
+                    .Err(_) => return .Err((.Transport {
+                        kind: "utf8",
+                        message: "failed to decode response body as utf-8",
+                        retryable: false,
+                    }, attempt + 1))
+                }
+                if resp.status >= 200 && resp.status < 300 {
+                    return .Ok((text, attempt + 1))
+                }
+                let err = classify_http_error(
+                    provider,
+                    resp.status,
+                    text,
+                    resp.header("retry-after-ms"),
+                    resp.header("retry-after"),
+                    max_retry_ms,
+                )
+                if !wait_or_stop_retry(err, attempt, max_retries, retry_base_ms, max_retry_ms, timeouts, start_ns) {
+                    return .Err((err, attempt + 1))
+                }
+                attempt += 1
+            }
+            .Err(ce) => {
+                let err = classify_client_error(ce)
+                if !wait_or_stop_retry(err, attempt, max_retries, retry_base_ms, max_retry_ms, timeouts, start_ns) {
+                    return .Err((err, attempt + 1))
+                }
+                attempt += 1
+            }
+        }
+    }
+}
+
+/// POST JSON and buffer the full response body with real backoff sleep on retryable errors.
+pub fn post_json_with_retry_cfg(
+    url: str,
+    body: str,
+    provider: aiconnect.ProviderKind,
+    api_key: str,
+    extra_headers: Vec<(str, str)>,
+    timeouts: TimeoutConfig,
+    max_retries: u64,
+    retry_base_ms: u64,
+    max_retry_ms: u64,
+) -> (str, u64) needs { http.Client, std.sys.Clock } fails { aiconnect.AiError } {
+    match post_json_with_retry_counted(
+        url,
+        body,
+        provider,
+        api_key,
+        extra_headers,
+        timeouts,
+        max_retries,
+        retry_base_ms,
+        max_retry_ms,
+    ) {
+        .Ok(res) => res
+        .Err((err, _)) => fail err
+    }
+}
+
 /// POST JSON and buffer the full response body with real backoff sleep on retryable errors.
 pub fn post_json_with_retry(
     url: str,
@@ -161,79 +340,72 @@ pub fn post_json_with_retry(
     retry_base_ms: u64,
     max_retry_ms: u64,
 ) -> (str, u64) needs { http.Client, std.sys.Clock } fails { aiconnect.AiError } {
-    let attempt: u64 = 0
-    loop {
-        let req = build_request(url, body, provider, api_key, extra_headers, timeout_ms, false)?
-        let res = try http.Client.execute(req)
-        match res {
-            .Ok(resp) => {
-                let text = try { resp.text()? } catch {
-                    _ => fail aiconnect.AiError.Transport {
-                        kind: "utf8",
-                        message: "failed to decode response body as utf-8",
-                        retryable: false,
-                    }
-                }
-                if resp.status >= 200 && resp.status < 300 {
-                    return (text, attempt + 1)
-                }
-                let err = classify_http_error(
-                    provider,
-                    resp.status,
-                    text,
-                    resp.header("retry-after-ms"),
-                    resp.header("retry-after"),
-                    max_retry_ms,
-                )
-                wait_or_fail_http_retry(move err, attempt, max_retries, retry_base_ms, max_retry_ms)?
-                attempt += 1
-                continue
-            }
-            .Err(ce) => {
-                let err = classify_client_error(ce)
-                wait_or_fail_http_retry(move err, attempt, max_retries, retry_base_ms, max_retry_ms)?
-                attempt += 1
-                continue
-            }
-        }
-    }
+    post_json_with_retry_cfg(
+        url,
+        body,
+        provider,
+        api_key,
+        extra_headers,
+        TimeoutConfig { timeout_ms },
+        max_retries,
+        retry_base_ms,
+        max_retry_ms,
+    )?
 }
 
-priv fn wait_or_fail_http_retry(
-    move err: aiconnect.AiError,
+priv fn wait_or_stop_retry(
+    err: aiconnect.AiError,
     attempt: u64,
     max_retries: u64,
     retry_base_ms: u64,
     max_retry_ms: u64,
-) -> () needs { std.sys.Clock } fails { aiconnect.AiError } {
-    if aiconnect.AiError.is_retryable(err) && attempt < max_retries {
-        let ra: Option<u64> = match err {
-            .Http { retry_after_ms, .. } => retry_after_ms
-            _ => .None
-        }
-        let delay = aiconnect.retry.backoff_ms(attempt, retry_base_ms, max_retry_ms, ra)
-        aiconnect.retry.sleep_backoff(delay)
-        return ()
+    timeouts: TimeoutConfig,
+    start_ns: u64,
+) -> bool needs { std.sys.Clock } {
+    if !aiconnect.AiError.is_retryable(err) || attempt >= max_retries {
+        return false
     }
-    fail err
+    let ra: Option<u64> = match err {
+        .Http { retry_after_ms, .. } => retry_after_ms
+        _ => .None
+    }
+    let seed = std.sys.Clock.now()
+    let delay = aiconnect.retry.backoff_ms_with_jitter(attempt, retry_base_ms, max_retry_ms, ra, seed)
+    if remaining_deadline_ms(timeouts, start_ns) is .Some(rem) {
+        if rem == 0u64 || delay >= rem {
+            return false
+        }
+    }
+    aiconnect.retry.sleep_backoff(delay)
+    true
 }
 
-/// Open a streaming POST response via `http.Client.open` without buffering 2xx bodies.
+/// Open a streaming POST response via `http.Client.open` with explicit timeout budgets.
 /// Only retries failures occurring before a 2xx response head is received.
-pub fn open_stream_with_retry(
+pub fn open_stream_with_retry_cfg(
     url: str,
     body: str,
     provider: aiconnect.ProviderKind,
     api_key: str,
     extra_headers: Vec<(str, str)>,
-    timeout_ms: u64,
+    timeouts: TimeoutConfig,
     max_retries: u64,
     retry_base_ms: u64,
     max_retry_ms: u64,
 ) -> (http.OpenedResponse, u64) needs { http.Client, std.sys.Clock } fails { aiconnect.AiError } {
+    let start_ns = std.sys.Clock.now()
+    let accept_sse = provider != .Ollama
     let attempt: u64 = 0
     loop {
-        let req = build_request(url, body, provider, api_key, extra_headers, timeout_ms, true)?
+        let .Some(attempt_budget) = compute_attempt_budget_ms(timeouts, start_ns) else {
+            fail aiconnect.AiError.Transport {
+                kind: "timeout",
+                message: "request deadline exceeded",
+                retryable: true,
+            }
+        }
+        let req_timeout = resolve_attempt_timeout(timeouts, attempt_budget)
+        let req = build_request_with_timeouts(url, body, provider, api_key, extra_headers, req_timeout, accept_sse)?
         let res = try http.Client.open(req)
         match res {
             .Ok(opened) => {
@@ -250,18 +422,46 @@ pub fn open_stream_with_retry(
                     headers.get("retry-after"),
                     max_retry_ms,
                 )
-                wait_or_fail_http_retry(move err, attempt, max_retries, retry_base_ms, max_retry_ms)?
+                if !wait_or_stop_retry(err, attempt, max_retries, retry_base_ms, max_retry_ms, timeouts, start_ns) {
+                    fail err
+                }
                 attempt += 1
-                continue
             }
             .Err(ce) => {
                 let err = classify_client_error(ce)
-                wait_or_fail_http_retry(move err, attempt, max_retries, retry_base_ms, max_retry_ms)?
+                if !wait_or_stop_retry(err, attempt, max_retries, retry_base_ms, max_retry_ms, timeouts, start_ns) {
+                    fail err
+                }
                 attempt += 1
-                continue
             }
         }
     }
+}
+
+/// Open a streaming POST response via `http.Client.open` without buffering 2xx bodies.
+/// Only retries failures occurring before a 2xx response head is received.
+pub fn open_stream_with_retry(
+    url: str,
+    body: str,
+    provider: aiconnect.ProviderKind,
+    api_key: str,
+    extra_headers: Vec<(str, str)>,
+    timeout_ms: u64,
+    max_retries: u64,
+    retry_base_ms: u64,
+    max_retry_ms: u64,
+) -> (http.OpenedResponse, u64) needs { http.Client, std.sys.Clock } fails { aiconnect.AiError } {
+    open_stream_with_retry_cfg(
+        url,
+        body,
+        provider,
+        api_key,
+        extra_headers,
+        TimeoutConfig { timeout_ms },
+        max_retries,
+        retry_base_ms,
+        max_retry_ms,
+    )?
 }
 
 priv fn read_bounded_text(move handle: http.BodyHandle) -> str needs { http.Client } {

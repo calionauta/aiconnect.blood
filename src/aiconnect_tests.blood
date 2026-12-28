@@ -341,11 +341,22 @@ test "pre-flight validation rejects invalid models, requests, and unsupported ca
         )
         assert bad_choice is .Err(.InvalidRequest { .. })
 
-        let bad_cache = try aiconnect.generate_text(
-            o3,
+        // prompt_caching is portable across OpenAI, OpenRouter, Compat, Google, and Anthropic;
+        // Ollama still rejects it when capabilities.prompt_caching is false.
+        let ol_cache = try aiconnect.generate_text(
+            ol,
             aiconnect.GenerateRequest.prompt("hi").with_prompt_caching(true),
         )
-        assert bad_cache is .Err(.Unsupported { capability: "prompt_caching", .. })
+        assert ol_cache is .Err(.Unsupported { capability: "prompt_caching", .. })
+
+        let compat_gpt5 = aiconnect.Model.new(.Compat, "openai/gpt-5")
+            .with_base_url("http://127.0.0.1:8080/v1")
+            .build()?
+        let compat_temp = try aiconnect.generate_text(
+            compat_gpt5,
+            aiconnect.GenerateRequest.prompt("hi").with_temperature(0.4),
+        )
+        assert compat_temp is .Err(.Unsupported { capability: "temperature", .. })
 
         let img_req = aiconnect.GenerateRequest.from_messages([
             aiconnect.Message.user_parts([
@@ -353,7 +364,7 @@ test "pre-flight validation rejects invalid models, requests, and unsupported ca
                 .ImageUrl { url: "https://example.com/a.png" },
             ]),
         ])
-        let gem_img = try aiconnect.generate_text(gem, img_req.clone())
+        let gem_img = try aiconnect.generate_text(gem, img_req)
         assert gem_img is .Err(.Unsupported { capability: "image_url", .. })
         let ol_img = try aiconnect.generate_text(ol, img_req)
         assert ol_img is .Err(.Unsupported { capability: "image_url", .. })
@@ -363,6 +374,14 @@ test "pre-flight validation rejects invalid models, requests, and unsupported ca
             aiconnect.GenerateRequest.prompt("hi").with_reasoning_effort("low").with_temperature(0.5),
         )
         assert ant_conflict is .Err(.InvalidRequest { .. })
+
+        let ant_thinking_schema = try aiconnect.generate_text(
+            ant,
+            aiconnect.GenerateRequest.prompt("hi")
+                .with_reasoning_effort("medium")
+                .with_schema<StrictCard>("strict_card"),
+        )
+        assert ant_thinking_schema is .Err(.InvalidRequest { .. })
 
         let override_temp = try aiconnect.generate_text(
             oa,
@@ -694,6 +713,7 @@ test "anthropic encodes prompt caching, forced schema tool, tool_use history, an
         assert resp.tool_calls[0].arguments_json == "{\"query\":\"tree\"}"
         assert resp.usage.input_tokens == 8
         assert resp.usage.output_tokens == 5
+        assert resp.usage.total_tokens == 13
         assert http.ClientStubCtrl.open_body_count() == 0
     }
 }
@@ -1175,7 +1195,13 @@ test "Ai.Fallback and Ai.Log emit structured fields on success and failure for u
             .Err(.Http { status: 503, provider: "openai", message: "down", retryable: true, retry_after_ms: .None }),
             .Response(aiconnect.GenerateResponse {
                 text: "Backup OK",
-                usage: aiconnect.Usage { input_tokens: 10, output_tokens: 4, total_tokens: 14 },
+                usage: aiconnect.Usage {
+                    input_tokens: 10,
+                    output_tokens: 4,
+                    total_tokens: 14,
+                    cache_read_tokens: 6,
+                    cache_write_tokens: 2,
+                },
                 finish_reason: .Stop,
                 model: "gemini-2.5-flash",
                 provider: "google",
@@ -1193,10 +1219,12 @@ test "Ai.Fallback and Ai.Log emit structured fields on success and failure for u
         assert logs.len() == 1
         assert logs[0].level == .Info
         assert logs[0].msg == "aiconnect.generate"
-        assert log_field(logs[0], "provider") == .Some("openai")
-        assert log_field(logs[0], "model") == .Some("gpt-4o-mini")
+        assert log_field(logs[0], "provider") == .Some("google")
+        assert log_field(logs[0], "model") == .Some("gemini-2.5-flash")
         assert log_field(logs[0], "input_tokens") == .Some("10")
         assert log_field(logs[0], "output_tokens") == .Some("4")
+        assert log_field(logs[0], "cache_read_tokens") == .Some("6")
+        assert log_field(logs[0], "cache_write_tokens") == .Some("2")
         assert log_field(logs[0], "used_fallback") == .Some("true")
     }
 
@@ -1572,3 +1600,545 @@ test "gemini-decisions uses bearer auth for non-google gateways and x-goog-api-k
         assert http.ClientStubCtrl.open_body_count() == 0
     }
 }
+
+test "compat reasoning models, prompt_cache_key, reasoning_effort gating, and reasoning field decoding" {
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply {
+                status: 200,
+                body: r#"{"model":"gpt-5","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok","reasoning":"chain from reasoning"}}]}"#,
+            },
+            SeqReply {
+                status: 200,
+                body: r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#,
+            },
+            SeqReply {
+                status: 200,
+                body: r#"{"model":"gpt-5","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#,
+            },
+            SeqReply {
+                status: 200,
+                body: "data: {\"choices\":[{\"delta\":{\"reasoning\":\"delta thought\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let compat_r = aiconnect.Model.new(.Compat, "openai/gpt-5")
+            .with_base_url("http://127.0.0.1:8080/v1")
+            .build()?
+        let r1 = aiconnect.generate_text(
+            compat_r,
+            aiconnect.GenerateRequest.prompt("hi")
+                .with_max_tokens(300)
+                .with_reasoning_effort("low")
+                .with_prompt_caching(true)
+                .with_prompt_cache_key("sys-v1"),
+        )?
+        assert r1.reasoning == "chain from reasoning"
+
+        let oa_std = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk").build()?
+        let _ = aiconnect.generate_text(
+            oa_std,
+            aiconnect.GenerateRequest.prompt("hi").with_reasoning_effort("high"),
+        )?
+
+        let _ = aiconnect.generate_text(
+            compat_r,
+            aiconnect.GenerateRequest.prompt("hi").with_reasoning_effort("none"),
+        )?
+
+        let streamed = aiconnect.stream_text(
+            compat_r,
+            aiconnect.GenerateRequest.prompt("hi"),
+            |_| true,
+        )?
+        assert streamed.reasoning == "delta thought"
+        assert streamed.text == "done"
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 4
+        let b0 = parse_req_json(sent[0])
+        assert json_get(b0, "max_completion_tokens").as_u64() == .Some(300u64)
+        assert !json_has(b0, "max_tokens")
+        assert json_get(b0, "reasoning_effort").as_str() == .Some("low")
+        assert json_get(b0, "prompt_cache_key").as_str() == .Some("sys-v1")
+
+        let b1 = parse_req_json(sent[1])
+        assert !json_has(b1, "reasoning_effort")
+
+        let b2 = parse_req_json(sent[2])
+        assert !json_has(b2, "reasoning_effort")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "google thinkingConfig matches model family, maps promptFeedback.blockReason, preserves SSE tool indices and trailing usage, and inlines schema refs/nullables" {
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}"# },
+            SeqReply { status: 200, body: r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}"# },
+            SeqReply { status: 200, body: r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}"# },
+            SeqReply { status: 200, body: r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}"# },
+            SeqReply { status: 200, body: r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}"# },
+            SeqReply { status: 200, body: r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]}"# },
+            SeqReply { status: 200, body: r#"{"promptFeedback":{"blockReason":"SAFETY"}}"# },
+            SeqReply { status: 200, body: r#"{"candidates":[],"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}"# },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let g25 = aiconnect.Model.new(.Google, "gemini-2.5-flash").with_api_key("gk").build()?
+        let g3 = aiconnect.Model.new(.Google, "gemini-3-flash").with_api_key("gk").build()?
+        let g20 = aiconnect.Model.new(.Google, "gemini-2.0-flash").with_api_key("gk").build()?
+
+        let _ = aiconnect.generate_text(g25, aiconnect.GenerateRequest.prompt("hi").with_reasoning_effort("none"))?
+        let _ = aiconnect.generate_text(g25, aiconnect.GenerateRequest.prompt("hi").with_reasoning_effort("low"))?
+        let _ = aiconnect.generate_text(g25, aiconnect.GenerateRequest.prompt("hi").with_reasoning_effort("high"))?
+        let _ = aiconnect.generate_text(g3, aiconnect.GenerateRequest.prompt("hi").with_reasoning_effort("off"))?
+        let _ = aiconnect.generate_text(g3, aiconnect.GenerateRequest.prompt("hi").with_reasoning_effort("medium"))?
+        let _ = aiconnect.generate_text(
+            g20,
+            aiconnect.GenerateRequest.prompt("hi")
+                .with_reasoning_effort("high")
+                .with_response_schema(aiconnect.ResponseSchema {
+                    name: "ref_card",
+                    schema_json: r##"{"type":"object","$defs":{"Note":{"type":"object","properties":{"body":{"anyOf":[{"type":"string"},{"type":"null"}]}}}},"properties":{"title":{"type":["string","null"]},"note":{"$ref":"#/$defs/Note"}}}"##,
+                }),
+        )?
+        let blocked_missing = try aiconnect.generate_text(g25, aiconnect.GenerateRequest.prompt("bad"))
+        assert blocked_missing is .Err(.GenerationBlocked { reason: .ContentFilter, .. })
+        let blocked_empty = try aiconnect.generate_text(g25, aiconnect.GenerateRequest.prompt("bad"))
+        assert blocked_empty is .Err(.GenerationBlocked { reason: .ContentFilter, .. })
+
+        let sent = http.ClientStubCtrl.requests()
+        assert json_get(json_get(json_get(parse_req_json(sent[0]), "generationConfig"), "thinkingConfig"), "thinkingBudget").as_u64() == .Some(0u64)
+        assert json_get(json_get(json_get(parse_req_json(sent[1]), "generationConfig"), "thinkingConfig"), "thinkingBudget").as_u64() == .Some(1_024u64)
+        assert json_get(json_get(json_get(parse_req_json(sent[2]), "generationConfig"), "thinkingConfig"), "thinkingBudget").as_u64() == .Some(8_192u64)
+        assert json_get(json_get(json_get(parse_req_json(sent[3]), "generationConfig"), "thinkingConfig"), "thinkingLevel").as_str() == .Some("minimal")
+        assert json_get(json_get(json_get(parse_req_json(sent[4]), "generationConfig"), "thinkingConfig"), "thinkingLevel").as_str() == .Some("medium")
+
+        let b5_gc = json_get(parse_req_json(sent[5]), "generationConfig")
+        assert !json_has(b5_gc, "thinkingConfig")
+        let rs = json_get(b5_gc, "responseSchema")
+        assert !json_has(rs, "$$defs")
+        let title_prop = json_get(json_get(rs, "properties"), "title")
+        assert json_get(title_prop, "type").as_str() == .Some("string")
+        assert json_get(title_prop, "nullable").as_bool() == .Some(true)
+        let note_prop = json_get(json_get(rs, "properties"), "note")
+        assert json_get(note_prop, "type").as_str() == .Some("object")
+        let body_prop = json_get(json_get(note_prop, "properties"), "body")
+        assert json_get(body_prop, "type").as_str() == .Some("string")
+        assert json_get(body_prop, "nullable").as_bool() == .Some(true)
+    }
+
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"first\",\"args\":{\"a\":1}}}]}}]}\n\ndata: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"second\",\"args\":{\"b\":2}}}]}}]}\n\ndata: {\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":7,\"totalTokenCount\":18}}\n\n"
+        http.ClientStubCtrl.set_chunk_size(9)
+        http.ClientStubCtrl.on_post("/v1beta/models/gemini-2.5-flash:streamGenerateContent", 200, sse)
+        let g25 = aiconnect.Model.new(.Google, "gemini-2.5-flash").with_api_key("gk").build()?
+        let indices: Vec<u64> = []
+        let resp = aiconnect.stream_text(g25, aiconnect.GenerateRequest.prompt("tools"), |ev| {
+            if ev is .ToolCallDelta { index, .. } {
+                indices.push(index)
+            }
+            true
+        })?
+        assert indices.len() == 2
+        assert indices[0] == 0u64
+        assert indices[1] == 1u64
+        assert resp.tool_calls.len() == 2
+        assert resp.tool_calls[0].name == "first"
+        assert resp.tool_calls[1].name == "second"
+        assert resp.usage.total_tokens == 18
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "anthropic disables thinking for none/off/unknown, supports system-only caching, preserves signature_delta, and unwraps forced schema streams" {
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: r#"{"model":"claude-sonnet-4","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":4,"output_tokens":2}}"# },
+            SeqReply { status: 200, body: r#"{"model":"claude-sonnet-4","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":4,"output_tokens":2}}"# },
+            SeqReply { status: 200, body: r#"{"model":"claude-sonnet-4","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":4,"output_tokens":2}}"# },
+            SeqReply { status: 200, body: r#"{"model":"claude-sonnet-4","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":4,"output_tokens":2}}"# },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let ant = aiconnect.Model.new(.Anthropic, "claude-sonnet-4").with_api_key("ak").build()?
+        let multi: Vec<aiconnect.Message> = [
+            aiconnect.Message.user("u1"),
+            aiconnect.Message.assistant("a1"),
+            aiconnect.Message.user("u2"),
+        ]
+        let _ = aiconnect.generate_text(
+            ant,
+            aiconnect.GenerateRequest.prompt("hi")
+                .with_reasoning_effort("none")
+                .with_temperature(0.2),
+        )?
+        let _ = aiconnect.generate_text(
+            ant,
+            aiconnect.GenerateRequest.prompt("hi")
+                .with_reasoning_effort("bogus-effort")
+                .with_system("sys")
+                .with_prompt_caching(true),
+        )?
+        let _ = aiconnect.generate_text(
+            ant,
+            aiconnect.GenerateRequest.from_messages(multi.clone())
+                .with_system("sys")
+                .with_prompt_caching(true)
+                .with_prompt_caching_system_only(true),
+        )?
+        let _ = aiconnect.generate_text(
+            ant,
+            aiconnect.GenerateRequest.from_messages(move multi)
+                .with_system("sys")
+                .with_prompt_caching(true),
+        )?
+
+        let sent = http.ClientStubCtrl.requests()
+        let b0 = parse_req_json(sent[0])
+        assert !json_has(b0, "thinking")
+        assert json_get(b0, "temperature").as_f64() == .Some(0.2)
+
+        let b1 = parse_req_json(sent[1])
+        assert !json_has(b1, "thinking")
+        assert json_has(json_at(json_get(b1, "system"), 0), "cache_control")
+        assert !json_has(json_at(json_get(json_at(json_get(b1, "messages"), 0), "content"), 0), "cache_control")
+
+        let b2 = parse_req_json(sent[2])
+        assert json_has(json_at(json_get(b2, "system"), 0), "cache_control")
+        assert !json_has(json_at(json_get(json_at(json_get(b2, "messages"), 2), "content"), 0), "cache_control")
+
+        let b3 = parse_req_json(sent[3])
+        assert json_has(json_at(json_get(json_at(json_get(b3, "messages"), 2), "content"), 0), "cache_control")
+    }
+
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply {
+                status: 200,
+                body: "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_part1\"}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_s\",\"name\":\"strict_card\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"title\\\":\\\"A\\\",\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"question\\\":\\\"Q?\\\"}\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":6}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let ant = aiconnect.Model.new(.Anthropic, "claude-sonnet-4").with_api_key("ak").build()?
+        let saw_sig = ""
+        let resp = aiconnect.stream_text(
+            ant,
+            aiconnect.GenerateRequest.prompt("card").with_schema<StrictCard>("strict_card"),
+            |ev| {
+                if ev is .ReasoningSignatureDelta(s) { saw_sig.push(s) }
+                true
+            },
+        )?
+        assert saw_sig == "sig_part1"
+        assert resp.reasoning == "plan"
+        assert resp.text == r#"{"title":"A","question":"Q?"}"#
+        assert resp.tool_calls.is_empty()
+        assert resp.finish_reason == .Stop
+        assert resp.usage.input_tokens == 10
+        assert resp.usage.output_tokens == 6
+        assert resp.usage.total_tokens == 16
+        assert resp.response_messages[0].parts[0] == .Reasoning { text: "plan", signature: "sig_part1" }
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "ollama encodes think flag and omits SSE Accept header on streams, and openai normalizes strict schemas" {
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: r#"{"model":"qwen3:8b","message":{"role":"assistant","content":"ok"},"done":true}"# },
+            SeqReply { status: 200, body: r#"{"model":"qwen3:8b","message":{"role":"assistant","content":"ok"},"done":true}"# },
+            SeqReply { status: 200, body: "{\"message\":{\"content\":\"hi\"},\"done\":true}\n" },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let ol = aiconnect.Model.new(.Ollama, "qwen3:8b").build()?
+        let _ = aiconnect.generate_text(ol, aiconnect.GenerateRequest.prompt("hi").with_reasoning_effort("none"))?
+        let _ = aiconnect.generate_text(ol, aiconnect.GenerateRequest.prompt("hi").with_reasoning_effort("high"))?
+        let _ = aiconnect.stream_text(ol, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
+
+        let sent = http.ClientStubCtrl.requests()
+        assert json_get(parse_req_json(sent[0]), "think").as_bool() == .Some(false)
+        assert json_get(parse_req_json(sent[1]), "think").as_bool() == .Some(true)
+        assert sent[2].headers.get("accept") is .None
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"default\":\"ok\"}"}}]}"#,
+        )
+        let oa = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk").build()?
+        let _ = aiconnect.generate_text(
+            oa,
+            aiconnect.GenerateRequest.prompt("schema").with_response_schema(aiconnect.ResponseSchema {
+                name: "clean_strict",
+                schema_json: r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"default":{"type":"string","default":"x","minLength":1}},"required":["default"]}"#,
+            }),
+        )?
+        let sent = http.ClientStubCtrl.requests()
+        let js = json_get(json_get(parse_req_json(sent[0]), "response_format"), "json_schema")
+        assert json_get(js, "strict").as_bool() == .Some(true)
+        let schema = json_get(js, "schema")
+        assert json_get(schema, "additionalProperties").as_bool() == .Some(false)
+        assert !json_has(schema, "$$schema")
+        let default_prop = json_get(json_get(schema, "properties"), "default")
+        assert !json_has(default_prop, "default")
+        assert !json_has(default_prop, "minLength")
+        assert json_get(default_prop, "type").as_str() == .Some("string")
+    }
+}
+
+test "decide puts QUESTIONS before STATE, honors max_tokens/prompt_cache_key/retry_base_ms/fallback_on_decode_error, accumulates attempts, and rejects malformed state JSON" {
+    let qs: Vec<aiconnect.DecisionQuestion> = [
+        aiconnect.DecisionQuestion { key: "risk", text: "Direct risk?" },
+    ]
+
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply {
+                status: 200,
+                body: r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"answers\":{\"risk\":0.1}}"}}]}"#,
+            },
+        ]),
+        std.sys.Clock.Fixed,
+    } {
+        let bad_sys1 = try aiconnect.decide(
+            aiconnect.DecisionConfig { protocol: .SystemOne, base_url: "https://s1.local" },
+            .None,
+            "{not valid json",
+            qs,
+        )
+        assert bad_sys1 is .Err(.InvalidRequest { .. })
+        let bad_jev = try aiconnect.decide(
+            aiconnect.DecisionConfig { protocol: .SimpleJev, base_url: "https://jev.local" },
+            .None,
+            "{bad",
+            qs,
+        )
+        assert bad_jev is .Err(.InvalidRequest { .. })
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let res = aiconnect.decide(
+            aiconnect.DecisionConfig {
+                protocol: .OpenAIJson,
+                base_url: "https://oa.local",
+                reasoning_effort: "high",
+                prompt_cache_key: "triage-v1",
+            },
+            .None,
+            "{\"speech\":\"hello\"}",
+            qs,
+        )?
+        assert res.prob("risk") == 0.1
+        let body = parse_req_json(http.ClientStubCtrl.requests()[0])
+        assert json_get(body, "max_tokens").as_u64() == .Some(256u64)
+        assert json_get(body, "prompt_cache_key").as_str() == .Some("triage-v1")
+        assert !json_has(body, "reasoning_effort")
+        let user_prompt = json_get(json_at(json_get(body, "messages"), 1), "content").as_str() ?? ""
+        let q_pos = try user_prompt.find("QUESTIONS:")
+        let s_pos = try user_prompt.find("STATE:")
+        match (q_pos, s_pos) {
+            (.Ok(qp), .Ok(sp)) => assert qp < sp
+            _ => assert false
+        }
+    }
+
+    // retry_base_ms respected and primary + fallback attempts accumulated.
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 503, body: r#"{"error":{"message":"busy"}}"# },
+            SeqReply { status: 503, body: r#"{"error":{"message":"still busy"}}"# },
+            SeqReply { status: 200, body: r#"{"model":"jev","answers":{"risk":{"noul":0.4}}}"# },
+        ]),
+        std.sys.Clock.Test,
+    } {
+        std.sys.Clock.TestControl.reset()
+        let res = aiconnect.decide(
+            aiconnect.DecisionConfig {
+                protocol: .GeminiDecisions,
+                base_url: "https://p.local",
+                max_retries: 1,
+                retry_base_ms: 120,
+                max_retry_ms: 500,
+            },
+            .Some(aiconnect.DecisionConfig {
+                protocol: .SystemOne,
+                base_url: "https://fb.local",
+                max_retries: 0,
+            }),
+            "{}",
+            qs,
+        )?
+        assert res.used_fallback
+        assert res.attempts == 3
+        assert std.sys.Clock.TestControl.reading() >= 120_000_000u64
+    }
+
+    // fallback_on_decode_error controls fallback on malformed 200 JSON and 4xx HTTP errors.
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: "{bad" },
+            SeqReply { status: 200, body: "{bad" },
+            SeqReply { status: 200, body: r#"{"model":"jev","answers":{"risk":{"noul":0.6}}}"# },
+        ]),
+        std.sys.Clock.Fixed,
+    } {
+        let fb = aiconnect.DecisionConfig { protocol: .SystemOne, base_url: "https://fb.local", max_retries: 0 }
+        let no_fb = try aiconnect.decide(
+            aiconnect.DecisionConfig { protocol: .GeminiDecisions, base_url: "https://p.local", max_retries: 0, fallback_on_decode_error: false },
+            .Some(fb.clone()),
+            "{}",
+            qs,
+        )
+        assert no_fb is .Err(.InvalidResponse { .. })
+
+        let ok_fb = aiconnect.decide(
+            aiconnect.DecisionConfig { protocol: .GeminiDecisions, base_url: "https://p.local", max_retries: 0, fallback_on_decode_error: true },
+            .Some(fb),
+            "{}",
+            qs,
+        )?
+        assert ok_fb.used_fallback
+        assert ok_fb.attempts == 2
+        assert ok_fb.prob("risk") == 0.6
+    }
+}
+
+test "transport enforces timeout budgets, deadline clamping, 520/522/524/529 retries, UTF-8 error slicing, and Ai.Fallback request adaptation" {
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 529, body: r#"{"error":{"message":"overloaded"}}"# },
+            SeqReply { status: 520, body: "bad gateway" },
+            SeqReply { status: 522, body: "origin timeout" },
+            SeqReply { status: 524, body: "gateway timeout" },
+            SeqReply { status: 200, body: r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"# },
+        ]),
+        std.sys.Clock.Test,
+        aiconnect.Ai.Live,
+    } {
+        std.sys.Clock.TestControl.reset()
+        let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini")
+            .with_api_key("sk")
+            .with_timeout_ms(5_000)
+            .with_headers_timeout_ms(1_500)
+            .with_idle_timeout_ms(2_000)
+            .with_max_retries(4)
+            .with_retry_base_ms(10)
+            .with_max_retry_ms(20)
+            .build()?
+        let resp = aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("hi"))?
+        assert resp.attempts == 5
+        let req0 = http.ClientStubCtrl.requests()[0]
+        assert req0.timeout.headers_ms == 1_500u64
+        assert req0.timeout.idle_ms == 2_000u64
+        assert req0.timeout.total_ms == 5_000u64
+    }
+
+    // total_deadline_ms stops Timeout retries once deadline budget cannot fit another backoff.
+    provide {
+        http.Client.Stub(
+            http.ClientStubConfig.empty().with_route(http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/v1/chat/completions" },
+                reply: .Err { kind: .Timeout { phase: .Header } },
+            }),
+        ),
+        std.sys.Clock.Test,
+        aiconnect.Ai.Live,
+    } {
+        std.sys.Clock.TestControl.reset()
+        let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini")
+            .with_api_key("sk")
+            .with_timeout_ms(1_000)
+            .with_total_deadline_ms(500)
+            .with_max_retries(5)
+            .with_retry_base_ms(300)
+            .with_max_retry_ms(1_000)
+            .build()?
+        let res = try aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("slow"))
+        assert res is .Err(.Transport { kind: "timeout", .. })
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        assert sent[0].timeout.total_ms == 500u64
+        assert sent[1].timeout.total_ms == 200u64
+    }
+
+    // UTF-8 multi-byte character straddling byte 200 must not be split.
+    let prefix = ""
+    for _ in 0..199 { prefix.push("a") }
+    let utf8_err_body = "${prefix}é tail"
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([SeqReply { status: 400, body: utf8_err_body }]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk").with_max_retries(0).build()?
+        let res = try aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("hi"))
+        match res {
+            .Err(.Http { message, .. }) => {
+                assert message.len() == 199u64
+                assert (try std.bytes.to_str(std.bytes.of_str(message).view_of())) is .Ok(_)
+            }
+            _ => assert false
+        }
+    }
+
+    // Ai.Fallback clears model_override and strips unsupported temperature/prompt_caching for backup.
+    let primary = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-p").build()?
+    let backup = aiconnect.Model.new(.Compat, "openai/o3-mini")
+        .with_base_url("http://127.0.0.1:8080/v1")
+        .build()?
+    provide {
+        aiconnect.Ai.Stub([
+            .Err(.Http { status: 503, provider: "openai", message: "down", retryable: true, retry_after_ms: .None }),
+            .Text("backup"),
+        ]),
+        aiconnect.Ai.Fallback(backup),
+    } {
+        let resp = aiconnect.generate_text(
+            primary,
+            aiconnect.GenerateRequest.prompt("hi")
+                .with_model_override("gpt-4o")
+                .with_temperature(0.5)
+                .with_prompt_caching(true)
+                .with_prompt_caching_system_only(true),
+        )?
+        assert resp.used_fallback
+        let calls = aiconnect.AiStubCtrl.calls()
+        assert calls.len() == 2
+        assert calls[1].1.model_override == ""
+        assert calls[1].1.temperature is .None
+        assert !calls[1].1.prompt_caching
+        assert !calls[1].1.prompt_caching_system_only
+    }
+}
+

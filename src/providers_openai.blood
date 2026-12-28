@@ -75,8 +75,11 @@ pub fn encode_request(
         w.field_str("type", "json_object")
         w.end_object()
     }
-    if !req.reasoning_effort.is_empty() {
+    if caps.reasoning && aiconnect.is_active_reasoning_effort(req.reasoning_effort) {
         w.field_str("reasoning_effort", req.reasoning_effort)
+    }
+    if !req.prompt_cache_key.trim().is_empty() {
+        w.field_str("prompt_cache_key", req.prompt_cache_key.trim())
     }
     aiconnect.write_function_tools_field(mut w, req.tools)
     if req.tool_choice is .Some(tc) {
@@ -235,7 +238,7 @@ pub fn decode_response(
     let tool_calls: Vec<aiconnect.ToolCall> = []
     if first.get_view("message") is .Some(msg) {
         text = aiconnect.json.get_str(msg, "content") ?? ""
-        reasoning = aiconnect.json.get_str(msg, "reasoning_content") ?? ""
+        reasoning = extract_reasoning(msg) ?? ""
         if msg.get_view("tool_calls") is .Some(tcs_val) {
             let n = tcs_val.len()
             for i in 0..n {
@@ -272,6 +275,16 @@ pub fn decode_response(
     })
 }
 
+priv fn extract_reasoning(obj: std.json.Value) -> Option<str> {
+    if aiconnect.json.get_str(obj, "reasoning_content") is .Some(r) {
+        if !r.is_empty() { return .Some(r) }
+    }
+    if aiconnect.json.get_str(obj, "reasoning") is .Some(r) {
+        if !r.is_empty() { return .Some(r) }
+    }
+    .None
+}
+
 /// Decode one OpenAI SSE event incrementally, appending normalized events into `out`.
 /// Returns `true` when the terminal `[DONE]` sentinel is received.
 pub fn decode_sse_frame(ev: http.SseEvent, mut out: Vec<aiconnect.StreamEvent>) -> bool {
@@ -305,8 +318,8 @@ pub fn decode_sse_frame(ev: http.SseEvent, mut out: Vec<aiconnect.StreamEvent>) 
     if val.get_view("choices") is .Some(choices) {
         if choices.at_view(0) is .Some(c) {
             if c.get_view("delta") is .Some(delta) {
-                if aiconnect.json.get_str(delta, "reasoning_content") is .Some(r) {
-                    if !r.is_empty() { out.push(.ReasoningDelta(r)) }
+                if extract_reasoning(delta) is .Some(r) {
+                    out.push(.ReasoningDelta(r))
                 }
                 if aiconnect.json.get_str(delta, "content") is .Some(t) {
                     if !t.is_empty() { out.push(.TextDelta(t)) }

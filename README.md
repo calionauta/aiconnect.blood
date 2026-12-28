@@ -4,7 +4,7 @@
 >
 > Ship reliable LLM integrations without framework bloat or extra package grants: compile-time `@derive(std.JsonSchema)` output with automatic 1-shot diagnostic repair, real chunk-by-chunk cancelable streaming, multi-step tool loops with human-in-the-loop pause, semantic decision triage, and composable `service`/`layer` middleware (`Ai.Fallback`, `Ai.Log`, and 100% offline `Ai.Stub`).
 
-`Version: v0.2.2` · `Blood: 0.0.25` · `Deps: http only (zero extra grants)` · `Tests: 100% offline` · `License: MIT`
+`Version: v0.3.0` · `Blood: 0.0.25` · `Deps: http only (zero extra grants)` · `Tests: 100% offline` · `License: MIT`
 
 ---
 
@@ -54,7 +54,7 @@ Add `aiconnect` to your `package.blood`. **No additional `Grant` entries are nee
 ```blood
 Dep {
     name: "aiconnect"
-    source: .Git { url: "https://github.com/calionauta/aiconnect.blood.git", tag: "v0.2.2" }
+    source: .Git { url: "https://github.com/calionauta/aiconnect.blood.git", tag: "v0.3.0" }
 }
 ```
 
@@ -122,12 +122,12 @@ flowchart TB
 
 | Provider | Enum | Wire format | API key env var(s) | Base URL env var | Notes |
 | --- | --- | --- | --- | --- | --- |
-| OpenAI | `.OpenAI` | `/v1/chat/completions` (SSE) | `OPENAI_API_KEY` | `OPENAI_BASE_URL` | Auto-sets `max_completion_tokens` & disables `temperature` for `o1`/`o3`/`o4`/`gpt-5`; sends `stream_options.include_usage` |
-| Anthropic | `.Anthropic` | `/v1/messages` (SSE) | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` | Preserves `thinking.signature` for replay; supports `prompt_caching` (`cache_control`); schema via forced tool |
-| Google Gemini | `.Google` | `generateContent` / `streamGenerateContent?alt=sse` | `GEMINI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY` | `GEMINI_BASE_URL`, `GOOGLE_GENERATIVE_AI_BASE_URL` | Strips unsupported keywords from `responseSchema`; separates `thought: true` parts; `ImageBase64` only |
+| OpenAI | `.OpenAI` | `/v1/chat/completions` (SSE) | `OPENAI_API_KEY` | `OPENAI_BASE_URL` | Auto-sets `max_completion_tokens` & disables `temperature` for `o1`/`o3`/`o4`/`gpt-5`; sends `stream_options.include_usage` and `prompt_cache_key` |
+| Anthropic | `.Anthropic` | `/v1/messages` (SSE) | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` | Preserves `thinking.signature` (emits `.ReasoningSignatureDelta`) for replay; `"none"`/`"off"` disables thinking; supports `prompt_caching` (`cache_control`) & `prompt_caching_system_only`; schema via forced tool |
+| Google Gemini | `.Google` | `generateContent` / `streamGenerateContent?alt=sse` | `GEMINI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY` | `GEMINI_BASE_URL`, `GOOGLE_GENERATIVE_AI_BASE_URL` | Uses `thinkingBudget` on `gemini-2.5*` and `thinkingLevel` on `gemini-3*`; maps `blockReason` → `GenerationBlocked`; strips unsupported keywords from `responseSchema`; separates `thought: true` parts; `ImageBase64` only |
 | OpenRouter | `.OpenRouter` | OpenAI-compatible `/api/v1/chat/completions` | `OPENROUTER_API_KEY` | `OPENROUTER_BASE_URL` | `Model.from_env("openrouter/openai/gpt-4o-mini")` preserves nested `'/'` in model ID |
-| Ollama | `.Ollama` | Native `/api/chat` (NDJSON) | *(none required)* | `OLLAMA_HOST` | Defaults to `http://127.0.0.1:11434`; native JSON Schema in `format`; `ImageBase64` only |
-| Compat / Gateway | `.Compat` | Generic OpenAI-compatible | `COMPAT_API_KEY` *(optional)* | `COMPAT_BASE_URL` *(required)* | For vLLM, llama.cpp, LM Studio, `new-api` |
+| Ollama | `.Ollama` | Native `/api/chat` (NDJSON) | *(none required)* | `OLLAMA_HOST` | Defaults to `http://127.0.0.1:11434`; supports `think` from `reasoning_effort`; native JSON Schema in `format`; `ImageBase64` only |
+| Compat / Gateway | `.Compat` | Generic OpenAI-compatible | `COMPAT_API_KEY` *(optional)* | `COMPAT_BASE_URL` *(required)* | For vLLM, llama.cpp, LM Studio, `new-api`; detects reasoning models, gates `reasoning_effort`, decodes `reasoning`, forwards `prompt_cache_key` |
 
 ---
 
@@ -145,12 +145,15 @@ let local = aiconnect.Model.ollama("qwen3:8b")?
 let explicit = aiconnect.Model.new(.Compat, "qwen2.5-coder")
     .with_base_url("http://127.0.0.1:8080/v1")
     .with_timeout_ms(30_000)
+    .with_headers_timeout_ms(10_000)
+    .with_idle_timeout_ms(15_000)
+    .with_total_deadline_ms(45_000)
     .with_max_retries(2)
     .with_header("X-App", "my-service")
     .build()?
 ```
 
-> `model_override` on a `GenerateRequest` automatically recomputes `ModelCapabilities` for that target model during validation and encoding (e.g., overriding `gpt-4o-mini` → `o3-mini`).
+> `model_override` on a `GenerateRequest` automatically recomputes `ModelCapabilities` for that target model during validation and encoding (e.g., overriding `gpt-4o-mini` → `o3-mini`). Use `with_headers_timeout_ms`, `with_idle_timeout_ms`, and `with_total_deadline_ms` on `ModelBuilder` or `Model` to bound streaming TTFB, stalled chunks, and end-to-end duration separately.
 
 ### 2. Text, Multi-Turn, Media & Prompt Caching
 
@@ -162,7 +165,9 @@ let req = aiconnect.GenerateRequest.from_messages([
     ]),
 ])
     .with_system("Long stable system prompt...")
-    .with_prompt_caching(true) // supported on Anthropic; rejected immediately elsewhere
+    .with_prompt_caching(true)             // portable best-effort (Anthropic cache_control; accepted elsewhere)
+    .with_prompt_caching_system_only(true) // cache only the system prefix on Anthropic
+    .with_prompt_cache_key("sys-v1")       // forwarded on OpenAI / Compat gateways
 
 let resp = aiconnect.generate_text(anthropic_model, req)?
 // resp.usage exposes input_tokens, output_tokens, total_tokens,
@@ -171,7 +176,7 @@ let resp = aiconnect.generate_text(anthropic_model, req)?
 
 ### 3. Real Incremental Streaming & Cancellation
 
-`stream_text` reads chunks directly from `http.Client.open` (never buffering the whole response), flushes trailing SSE frames on EOF, handles sparse tool-call block indices cleanly, and closes the `BodyHandle` on every exit path.
+`stream_text` reads chunks directly from `http.Client.open` (never buffering the whole response; `Ai.Live` uses pooled `LiveSlotEntry` state), flushes trailing SSE frames on EOF, handles sparse tool-call block indices cleanly, and closes the `BodyHandle` on every exit path.
 
 ```blood
 let resp = aiconnect.stream_text(model, req, |ev| {
@@ -180,7 +185,7 @@ let resp = aiconnect.stream_text(model, req, |ev| {
             emit(chunk)
             true // return false to cancel immediately and close the HTTP stream
         }
-        .ReasoningDelta(_) | .ToolCallDelta { .. } | .UsageUpdate(_) | .Done(_) => true
+        .ReasoningDelta(_) | .ReasoningSignatureDelta(_) | .ToolCallDelta { .. } | .UsageUpdate(_) | .Done(_) => true
         .Error(_) => false
     }
 })?
@@ -206,8 +211,8 @@ let (card, resp) = aiconnect.generate_object<NarrativeCard>(
 )?
 ```
 
-- Sends native schemas to **OpenAI** (`json_schema`, sets `strict: true` only when all fields are required and `additionalProperties: false`), **Anthropic** (forced tool unwrapping), **Google Gemini** (`responseSchema`), and **Ollama** (`format`).
-- Stops immediately with `AiError.GenerationBlocked` on `ContentFilter` or `Length` (zero wasted repair call).
+- Sends native schemas to **OpenAI** (`json_schema`, normalizes `additionalProperties: false`, inlines `$ref`, handles `nullable: true`, and sets `strict: true` when all fields are required and `additionalProperties: false`), **Anthropic** (forced tool unwrapping, including streamed tool calls), **Google Gemini** (`responseSchema`), and **Ollama** (`format`).
+- Stops immediately with `AiError.GenerationBlocked` on `ContentFilter`, `Length`, or Gemini `blockReason` (zero wasted repair call).
 - Strips markdown code fences and runs a 1-shot diagnostic repair retry embedding the exact `std.json.Bad` error (or your custom `.with_repair_prompt(...)`).
 
 ### 5. Typed Tools, Auto Loop & Human-in-the-Loop Pause
@@ -240,8 +245,8 @@ provide {
     http.Client.Live,
     std.sys.Clock.Live,
     aiconnect.Ai.Live,
-    aiconnect.Ai.Fallback(backup_model), // sets resp.used_fallback = true (unary and stream)
-    aiconnect.Ai.Log,                    // emits structured std.Log events with duration_ms & tokens
+    aiconnect.Ai.Fallback(backup_model), // adapts request flags & sets resp.used_fallback = true (unary and stream)
+    aiconnect.Ai.Log,                    // logs actual provider/model, duration_ms & cache tokens
 } {
     let resp = aiconnect.generate_text(primary_model, req)?
 }
@@ -260,7 +265,7 @@ let res = aiconnect.decide(primary_cfg, .Some(fallback_cfg), state_json, qs)?
 let risk = res.prob("direct_risk")
 ```
 
-For `OpenAIJson`, default prompts are in English; override them via `DecisionConfig.instructions_override` and `DecisionConfig.system_override`.
+For `OpenAIJson`, default prompts are in English; static `QUESTIONS:` are emitted before dynamic `STATE:` to keep KV/prefix caches warm, and `max_tokens` defaults to `256`. Override wording via `DecisionConfig.instructions_override` / `system_override`, and tune reliability/caching with `retry_base_ms`, `max_tokens`, `fallback_on_decode_error`, and `prompt_cache_key`. Malformed JSON in `SystemOne`/`SimpleJev` fails fast instead of returning silent default probabilities.
 
 ---
 
@@ -269,16 +274,16 @@ For `OpenAIJson`, default prompts are in English; override them via `DecisionCon
 | `AiError` variant | When raised | Retried? | Triggers `Ai.Fallback`? |
 | --- | --- | --- | --- |
 | `MissingConfig` | Unknown provider/protocol, missing API key, empty model, missing `Compat` `base_url` | No | No |
-| `InvalidRequest` | Empty messages, invalid `temperature`/`max_tokens`, malformed tool/schema JSON, `tool_choice` without tools, Anthropic `temperature` + `reasoning_effort` | No | No |
-| `Unsupported` | Capability disabled for model/provider (`temperature`, `tools`, `structured_output`, `vision`, `image_url`, `streaming`, `prompt_caching`) | No | No |
+| `InvalidRequest` | Empty messages, invalid `temperature`/`max_tokens`, malformed tool/schema JSON, `tool_choice` without tools, Anthropic `temperature` + active `reasoning_effort` | No | No |
+| `Unsupported` | Capability disabled for model/provider (`temperature`, `tools`, `structured_output`, `vision`, `image_url`, `streaming`) | No | No |
 | `ContextOverflow` | Provider reports context limit exceeded (HTTP body or inline SSE error) | No | No |
-| `GenerationBlocked` | `generate_object` terminated by `ContentFilter` or `Length` | No | No |
+| `GenerationBlocked` | `generate_object` terminated by `ContentFilter`, `Length`, or Gemini `blockReason` | No | No |
 | `MaxStepsExceeded` | `run_tools` hit `max_steps` while still requesting tool calls | No | No |
-| `Http` | Non-2xx response (`408`, `429`, `500`, `502`, `503`, `504` or capacity 5xx are retryable; honors `retry-after-ms` & `retry-after`) | If retryable | If retryable / `429` / `5xx` |
+| `Http` | Non-2xx response (`408`, `429`, `500`, `502`, `503`, `504`, `520`, `522`, `524`, `529`, or capacity 5xx are retryable with jitter; honors `retry-after-ms` & `retry-after`) | If retryable | If retryable / `429` / `5xx` |
 | `Transport` | `connect`, `dns`, `timeout`, `transport` (retryable) or `tls`, `cancelled`, `body_read`, `utf8` | If retryable | Yes |
 | `StreamProtocol` | Malformed SSE/NDJSON frame or inline stream error | No | Yes |
-| `InvalidResponse` | Missing/empty choices/candidates or invalid JSON envelope | No | No |
-| `DecodeFailed` | `generate_object<T>` still failed `std.json.decode<T>` after 1-shot repair | No | No |
+| `InvalidResponse` | Missing/empty choices/candidates or invalid JSON envelope | No | No *(unless `fallback_on_decode_error` in `decide`)* |
+| `DecodeFailed` | `generate_object<T>` still failed `std.json.decode<T>` after 1-shot repair | No | No *(unless `fallback_on_decode_error` in `decide`)* |
 
 ---
 

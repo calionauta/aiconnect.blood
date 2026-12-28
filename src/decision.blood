@@ -58,6 +58,11 @@ pub fn validate(
     if cfg.timeout_ms == 0 {
         fail aiconnect.AiError.InvalidRequest { message: "decision timeout_ms must be greater than 0" }
     }
+    if cfg.max_tokens is .Some(mt) {
+        if mt == 0u64 {
+            fail aiconnect.AiError.InvalidRequest { message: "decision max_tokens must be greater than 0" }
+        }
+    }
     if questions.is_empty() {
         fail aiconnect.AiError.InvalidRequest { message: "at least one decision question is required" }
     }
@@ -77,37 +82,10 @@ pub fn encode_request(
     cfg: aiconnect.DecisionConfig,
     state_json: str,
     questions: Vec<aiconnect.DecisionQuestion>,
-) -> str {
+) -> str fails { aiconnect.AiError } {
     let model = if cfg.model.trim().is_empty() { default_model(cfg.protocol) } else { cfg.model.trim().clone() }
     match cfg.protocol {
-        .OpenAIJson => {
-            let prompt = std.text.Builder.new()
-            let header = if cfg.instructions_override.trim().is_empty() {
-                "Evaluate each question below against the provided state. Respond ONLY with JSON probabilities in [0.0, 1.0]."
-            } else {
-                cfg.instructions_override.trim()
-            }
-            prompt.push_str(header)
-            prompt.push_str("\nSTATE:\n")
-            prompt.push_str(state_json)
-            prompt.push_str("\nQUESTIONS:\n")
-            for i in 0..questions.len() {
-                let q = questions[i]
-                prompt.push_str("- ${q.key}: ${q.text}\n")
-            }
-            let sys = if cfg.system_override.trim().is_empty() {
-                "Return only a JSON object {\"answers\":{\"<key>\":<float 0..1>}}."
-            } else {
-                cfg.system_override.trim()
-            }
-            let caps = aiconnect.ModelCapabilities.for_model(.OpenAI, model)
-            let req = aiconnect.GenerateRequest.prompt(prompt.finish())
-                .with_system(sys)
-                .with_json_mode(true)
-                .with_temperature(0.0)
-                .with_reasoning_effort(cfg.reasoning_effort)
-            aiconnect.openai.encode_request(model, caps, req, false)
-        }
+        .OpenAIJson => encode_openai_json_request(cfg, model, state_json, questions)
         .GeminiDecisions | .OpenAIDecisions => {
             let qtype = if cfg.protocol == .OpenAIDecisions { "boolean" } else { "noul" }
             let w = std.json.Writer.new()
@@ -129,11 +107,17 @@ pub fn encode_request(
             w.finish()
         }
         .SystemOne | .SimpleJev => {
+            let trimmed_state = state_json.trim()
             let w = std.json.Writer.new()
             w.begin_object()
             w.field_str("model", model)
-            if state_json.trim().starts_with("{") {
-                aiconnect.json.write_raw_or_empty_obj(mut w, "state", state_json)
+            if trimmed_state.starts_with("{") {
+                match try std.json.Value.parse(trimmed_state) {
+                    .Ok(_) => aiconnect.json.write_raw_or_empty_obj(mut w, "state", trimmed_state)
+                    .Err(bad) => fail aiconnect.AiError.InvalidRequest {
+                        message: "invalid decision state_json at offset ${bad.at}",
+                    }
+                }
             } else {
                 w.field_str("state", state_json)
             }
@@ -152,6 +136,49 @@ pub fn encode_request(
             w.finish()
         }
     }
+}
+
+priv fn encode_openai_json_request(
+    cfg: aiconnect.DecisionConfig,
+    model: str,
+    state_json: str,
+    questions: Vec<aiconnect.DecisionQuestion>,
+) -> str {
+    let prompt = std.text.Builder.new()
+    let header = if cfg.instructions_override.trim().is_empty() {
+        "Evaluate each question below against the provided state. Respond ONLY with JSON probabilities in [0.0, 1.0]."
+    } else {
+        cfg.instructions_override.trim()
+    }
+    prompt.push_str(header)
+    // Emit static QUESTIONS before dynamic STATE so prefix/KV caching stays warm across turns.
+    prompt.push_str("\nQUESTIONS:\n")
+    for i in 0..questions.len() {
+        let q = questions[i]
+        prompt.push_str("- ${q.key}: ${q.text}\n")
+    }
+    prompt.push_str("\nSTATE:\n")
+    prompt.push_str(state_json)
+    let sys = if cfg.system_override.trim().is_empty() {
+        "Return only a JSON object {\"answers\":{\"<key>\":<float 0..1>}}."
+    } else {
+        cfg.system_override.trim()
+    }
+    let caps = aiconnect.ModelCapabilities.for_model(.OpenAI, model)
+    let effort = if caps.reasoning && aiconnect.is_active_reasoning_effort(cfg.reasoning_effort) {
+        cfg.reasoning_effort
+    } else {
+        ""
+    }
+    let max_tok = cfg.max_tokens ?? 256u64
+    let req = aiconnect.GenerateRequest.prompt(prompt.finish())
+        .with_system(sys)
+        .with_json_mode(true)
+        .with_temperature(0.0)
+        .with_max_tokens(max_tok)
+        .with_reasoning_effort(effort)
+        .with_prompt_cache_key(cfg.prompt_cache_key)
+    aiconnect.openai.encode_request(model, caps, req, false)
 }
 
 /// Normalize answers from any decision protocol into `Map<str, f64>` in `[0.0, 1.0]`.

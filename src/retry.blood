@@ -2,7 +2,16 @@ namespace aiconnect.retry
 
 /// Return true if an HTTP status code is considered transiently retryable.
 pub fn is_retryable_status(status: u16) -> bool {
-    status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+    status == 408
+        || status == 429
+        || status == 500
+        || status == 502
+        || status == 503
+        || status == 504
+        || status == 520
+        || status == 522
+        || status == 524
+        || status == 529
 }
 
 /// Return true if an error message indicates prompt/context window overflow (never retryable).
@@ -66,6 +75,28 @@ pub fn backoff_ms(attempt: u64, base_ms: u64, max_ms: u64, retry_after_ms: Optio
     let shift = std.num.min<u64>(attempt, 6u64)
     let mult = 1u64 << shift
     std.num.min<u64>(base_ms * mult, max_ms)
+}
+
+/// Compute bounded exponential backoff with deterministic additive jitter in `[0, raw / 4]`.
+/// When `retry_after_ms` is present or `seed == 0`, returns the exact unjittered delay.
+pub fn backoff_ms_with_jitter(
+    attempt: u64,
+    base_ms: u64,
+    max_ms: u64,
+    retry_after_ms: Option<u64>,
+    seed: u64,
+) -> u64 {
+    if retry_after_ms is .Some(ra) {
+        return std.num.min<u64>(ra, max_ms)
+    }
+    let raw = backoff_ms(attempt, base_ms, max_ms, .None)
+    let jitter_cap = raw / 4u64
+    if seed == 0u64 || jitter_cap == 0u64 || raw >= max_ms {
+        return raw
+    }
+    let mixed = seed ^ ((attempt + 1u64) << 17u64) ^ (seed >> 13u64)
+    let jitter = mixed % (jitter_cap + 1u64)
+    std.num.min<u64>(raw + jitter, max_ms)
 }
 
 /// Sleep for `delay_ms` using `std.sys.Clock` (instant under `Clock.Fixed` / `Clock.Test`).

@@ -87,109 +87,215 @@ pub fn get_bool(v: std.json.Value, key: str) -> Option<bool> {
     }
 }
 
-/// Inspect a JSON Schema for OpenAI strict mode compliance and return `(schema, is_strict)`.
-/// Strict mode is enabled only when every object schema forbids `additionalProperties` (or sets
-/// it to `false`) and lists every declared property inside `required`, recursively.
+/// Normalize a JSON Schema for OpenAI strict mode compliance and return `(schema, is_strict)`.
+/// Injects `additionalProperties: false` on object nodes when absent and strips keywords
+/// forbidden by OpenAI strict structured outputs before evaluating strictness.
 pub fn normalize_schema_openai(schema: std.json.Value) -> (std.json.Value, bool) {
-    let strict = is_openai_strict_schema(schema)
-    (schema.clone(), strict)
+    let cleaned = clean_openai_schema_node(schema)
+    let strict = is_openai_strict_schema(cleaned)
+    (cleaned, strict)
+}
+
+priv fn is_forbidden_openai_keyword(k: str) -> bool {
+    k == "$$schema"
+        || k == "$$id"
+        || k == "$$comment"
+        || k == "default"
+        || k == "examples"
+        || k == "minLength"
+        || k == "maxLength"
+        || k == "minimum"
+        || k == "maximum"
+        || k == "exclusiveMinimum"
+        || k == "exclusiveMaximum"
+        || k == "multipleOf"
+        || k == "pattern"
+        || k == "uniqueItems"
+        || k == "minItems"
+        || k == "maxItems"
+}
+
+priv fn clean_openai_schema_map(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let out_keys = std.buf.new<str>()
+            let out_vals = std.buf.new<std.json.Value>()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                out_keys.push(keys.get(i).clone())
+                out_vals.push(clean_openai_schema_node(values.get(i)))
+            }
+            .Object { keys: out_keys, values: out_vals }
+        }
+        other => other.clone()
+    }
+}
+
+priv fn clean_openai_schema_list(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let out_items = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                out_items.push(clean_openai_schema_node(items.get(i)))
+            }
+            .List { items: out_items }
+        }
+        other => clean_openai_schema_node(other)
+    }
+}
+
+priv fn clean_openai_field(k: str, val: std.json.Value) -> (std.json.Value, bool) {
+    if k == "properties" || k == "$$defs" || k == "definitions" {
+        let is_props = k == "properties" && val is .Object { .. }
+        return (clean_openai_schema_map(val), is_props)
+    }
+    if k == "items" || k == "anyOf" || k == "oneOf" || k == "allOf" {
+        return (clean_openai_schema_list(val), false)
+    }
+    (val.clone(), false)
+}
+
+priv fn clean_openai_schema_node(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let out_keys = std.buf.new<str>()
+            let out_vals = std.buf.new<std.json.Value>()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let is_obj_type = false
+            let has_props = false
+            let has_add_props = false
+            for i in 0..n {
+                let k = keys.get(i)
+                if is_forbidden_openai_keyword(k) { continue }
+                let val = values.get(i)
+                if k == "type" && val.as_str_view() == .Some("object") { is_obj_type = true }
+                if k == "additionalProperties" { has_add_props = true }
+                let (next_val, saw_props) = clean_openai_field(k, val)
+                if saw_props { has_props = true }
+                out_keys.push(k.clone())
+                out_vals.push(next_val)
+            }
+            if (is_obj_type || has_props) && !has_add_props {
+                out_keys.push("additionalProperties")
+                out_vals.push(.Bool { value: false })
+            }
+            .Object { keys: out_keys, values: out_vals }
+        }
+        .List { .. } => clean_openai_schema_list(v)
+        other => other.clone()
+    }
+}
+
+priv fn strict_properties_ok(
+    val: std.json.Value,
+    mut prop_names: Vec<str>,
+) -> bool {
+    let .Object { keys: pkeys, values: pvals } = val else { return true }
+    let pn = std.num.min<u64>(pkeys.len(), pvals.len())
+    for j in 0..pn {
+        prop_names.push(pkeys.get(j).clone())
+        if !is_openai_strict_schema(pvals.get(j)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strict_list_ok(val: std.json.Value) -> bool {
+    let .List { items } = val else { return true }
+    for j in 0..items.len() {
+        if !is_openai_strict_schema(items.get(j)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strict_defs_ok(val: std.json.Value) -> bool {
+    let .Object { values: dvals, .. } = val else { return true }
+    for j in 0..dvals.len() {
+        if !is_openai_strict_schema(dvals.get(j)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn collect_required_names(val: std.json.Value, mut req_names: Vec<str>) {
+    let .List { items } = val else { return }
+    for j in 0..items.len() {
+        if items.get(j).as_str() is .Some(rn) { req_names.push(rn) }
+    }
+}
+
+priv fn all_props_required(prop_names: Vec<str>, req_names: Vec<str>) -> bool {
+    for i in 0..prop_names.len() {
+        let found = for j in 0..req_names.len() {
+            if req_names[j] == prop_names[i] { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn strict_field_ok(
+    k: str,
+    val: std.json.Value,
+    mut prop_names: Vec<str>,
+    mut req_names: Vec<str>,
+) -> bool {
+    if k == "properties" {
+        return strict_properties_ok(val, mut prop_names)
+    }
+    if k == "required" {
+        collect_required_names(val, mut req_names)
+        return true
+    }
+    if k == "items" {
+        return is_openai_strict_schema(val)
+    }
+    if k == "anyOf" || k == "oneOf" || k == "allOf" {
+        return strict_list_ok(val)
+    }
+    if k == "$$defs" || k == "definitions" {
+        return strict_defs_ok(val)
+    }
+    true
+}
+
+priv fn is_openai_strict_object(v: std.json.Value) -> bool {
+    let .Object { keys, values } = v else { return true }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    let has_props = false
+    let add_props_false = false
+    let has_add_props = false
+    let prop_names: Vec<str> = []
+    let req_names: Vec<str> = []
+    let is_obj_type = false
+
+    for i in 0..n {
+        let k = keys.get(i)
+        let val = values.get(i)
+        if k == "type" && val.as_str_view() == .Some("object") {
+            is_obj_type = true
+        } else if k == "additionalProperties" {
+            has_add_props = true
+            add_props_false = val.as_bool() == .Some(false)
+        } else {
+            if k == "properties" { has_props = val is .Object { .. } }
+            if !strict_field_ok(k, val, mut prop_names, mut req_names) { return false }
+        }
+    }
+
+    if !(is_obj_type || has_props) {
+        return true
+    }
+    has_add_props && add_props_false && all_props_required(prop_names, req_names)
 }
 
 priv fn is_openai_strict_schema(v: std.json.Value) -> bool {
     match v {
-        .Object { keys, values } => {
-            let n = std.num.min<u64>(keys.len(), values.len())
-            let has_props = false
-            let add_props_false = false
-            let has_add_props = false
-            let prop_names: Vec<str> = []
-            let req_names: Vec<str> = []
-            let is_obj_type = false
-
-            for i in 0..n {
-                let k = keys.get(i)
-                let val = values.get(i)
-                if k == "type" {
-                    if val.as_str_view() is .Some(tv) {
-                        if tv == "object" { is_obj_type = true }
-                    }
-                } else if k == "properties" {
-                    match val {
-                        .Object { keys: pkeys, values: pvals } => {
-                            has_props = true
-                            let pn = std.num.min<u64>(pkeys.len(), pvals.len())
-                            for j in 0..pn {
-                                prop_names.push(pkeys.get(j).clone())
-                                if !is_openai_strict_schema(pvals.get(j)) {
-                                    return false
-                                }
-                            }
-                        }
-                        _ => ()
-                    }
-                } else if k == "required" {
-                    match val {
-                        .List { items } => {
-                            for j in 0..items.len() {
-                                if items.get(j).as_str() is .Some(rn) {
-                                    req_names.push(rn)
-                                }
-                            }
-                        }
-                        _ => ()
-                    }
-                } else if k == "additionalProperties" {
-                    has_add_props = true
-                    if val.as_bool() is .Some(b) {
-                        add_props_false = !b
-                    } else {
-                        add_props_false = false
-                    }
-                } else if k == "items" {
-                    if !is_openai_strict_schema(val) { return false }
-                } else if k == "anyOf" || k == "oneOf" || k == "allOf" {
-                    match val {
-                        .List { items } => {
-                            for j in 0..items.len() {
-                                if !is_openai_strict_schema(items.get(j)) {
-                                    return false
-                                }
-                            }
-                        }
-                        _ => ()
-                    }
-                } else if k == "$$defs" || k == "definitions" {
-                    match val {
-                        .Object { values: dvals, .. } => {
-                            for j in 0..dvals.len() {
-                                if !is_openai_strict_schema(dvals.get(j)) {
-                                    return false
-                                }
-                            }
-                        }
-                        _ => ()
-                    }
-                }
-            }
-
-            if is_obj_type || has_props {
-                if !has_add_props || !add_props_false {
-                    return false
-                }
-                for i in 0..prop_names.len() {
-                    let pname = prop_names[i]
-                    let found = false
-                    for j in 0..req_names.len() {
-                        if req_names[j] == pname {
-                            found = true
-                            break
-                        }
-                    }
-                    if !found { return false }
-                }
-            }
-            true
-        }
+        .Object { .. } => is_openai_strict_object(v)
         .List { items } => {
             for i in 0..items.len() {
                 if !is_openai_strict_schema(items.get(i)) {
@@ -202,37 +308,256 @@ priv fn is_openai_strict_schema(v: std.json.Value) -> bool {
     }
 }
 
-/// Remove JSON Schema keywords rejected by Gemini `responseSchema` recursively.
+/// Normalize a JSON Schema for Gemini `responseSchema`: inline local `$ref` definitions from
+/// `$defs`/`definitions`, convert nullable unions to `nullable: true`, and strip unsupported keys.
 pub fn normalize_schema_google(v: std.json.Value) -> std.json.Value {
+    let defs: Map<str, std.json.Value> = Map.new()
+    collect_schema_defs(v, mut defs)
+    normalize_google_node(v, defs, 0u64)
+}
+
+priv fn is_forbidden_google_keyword(k: str) -> bool {
+    k == "additionalProperties"
+        || k == "$$schema"
+        || k == "$$id"
+        || k == "$$comment"
+        || k == "default"
+        || k == "title"
+        || k == "examples"
+        || k == "$$defs"
+        || k == "definitions"
+}
+
+priv fn collect_schema_defs(v: std.json.Value, mut defs: Map<str, std.json.Value>) {
+    let .Object { keys, values } = v else { return }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        let k = keys.get(i)
+        if k != "$$defs" && k != "definitions" { continue }
+        let .Object { keys: dkeys, values: dvals } = values.get(i) else { continue }
+        let dn = std.num.min<u64>(dkeys.len(), dvals.len())
+        for j in 0..dn {
+            defs.insert(dkeys.get(j).clone(), dvals.get(j).clone())
+        }
+    }
+}
+
+priv fn resolve_ref_name(ref_str: str) -> Option<str> {
+    let prefix_defs = "#/$$defs/"
+    let prefix_legacy = "#/definitions/"
+    if ref_str.starts_with(prefix_defs) {
+        return .Some(ref_str[prefix_defs.len()..ref_str.len()].clone())
+    }
+    if ref_str.starts_with(prefix_legacy) {
+        return .Some(ref_str[prefix_legacy.len()..ref_str.len()].clone())
+    }
+    .None
+}
+
+priv fn is_null_schema(v: std.json.Value) -> bool {
+    match v {
+        .Object { .. } => v.get_view("type") is .Some(tv) && tv.as_str_view() == .Some("null")
+        _ => false
+    }
+}
+
+priv fn contains_key(out_keys: [str], target: str) -> bool {
+    for j in 0..out_keys.len() {
+        if out_keys[j] == target { return true }
+    }
+    false
+}
+
+priv fn merge_obj_siblings(
+    target: std.json.Value,
+    source: std.json.Value,
+    skip_key: str,
+    add_nullable: bool,
+    defs: Map<str, std.json.Value>,
+    depth: u64,
+) -> std.json.Value {
+    let out_keys = std.buf.new<str>()
+    let out_vals = std.buf.new<std.json.Value>()
+    let has_nullable = false
+    if target is .Object { keys: tkeys, values: tvals } {
+        let tn = std.num.min<u64>(tkeys.len(), tvals.len())
+        for i in 0..tn {
+            let tk = tkeys.get(i)
+            if tk == "nullable" { has_nullable = true }
+            out_keys.push(tk.clone())
+            out_vals.push(tvals.get(i).clone())
+        }
+    }
+    if source is .Object { keys: source_keys, values: source_vals } {
+        let sn = std.num.min<u64>(source_keys.len(), source_vals.len())
+        for i in 0..sn {
+            let sk = source_keys.get(i)
+            if sk == skip_key || is_forbidden_google_keyword(sk) { continue }
+            if sk == "nullable" { has_nullable = true }
+            if !contains_key(out_keys.view_of(), sk) {
+                out_keys.push(sk.clone())
+                out_vals.push(normalize_google_node(source_vals.get(i), defs, depth))
+            }
+        }
+    }
+    if add_nullable && !has_nullable {
+        out_keys.push("nullable")
+        out_vals.push(.Bool { value: true })
+    }
+    .Object { keys: out_keys, values: out_vals }
+}
+
+priv fn try_inline_google_ref(
+    source: std.json.Value,
+    defs: Map<str, std.json.Value>,
+    depth: u64,
+) -> Option<std.json.Value> {
+    if depth >= 16u64 { return .None }
+    let .Object { keys, values } = source else { return .None }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if keys.get(i) != "$$ref" { continue }
+        let .Some(ref_str) = values.get(i).as_str_view() else { continue }
+        let .Some(def_name) = resolve_ref_name(ref_str) else { continue }
+        let .Some(def_val) = defs.lookup(def_name) else { continue }
+        let resolved = normalize_google_node(def_val, defs, depth + 1u64)
+        return .Some(merge_obj_siblings(resolved, source, "$$ref", false, defs, depth + 1u64))
+    }
+    .None
+}
+
+priv fn try_collapse_nullable_union(
+    source: std.json.Value,
+    defs: Map<str, std.json.Value>,
+    depth: u64,
+) -> Option<std.json.Value> {
+    let .Object { keys, values } = source else { return .None }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        let k = keys.get(i)
+        if k != "anyOf" && k != "oneOf" { continue }
+        let .List { items } = values.get(i) else { continue }
+        let has_null = false
+        let non_null: Vec<std.json.Value> = []
+        for j in 0..items.len() {
+            let item = items.get(j)
+            if is_null_schema(item) { has_null = true } else { non_null.push(item.clone()) }
+        }
+        if has_null && non_null.len() == 1 {
+            let target = normalize_google_node(non_null[0], defs, depth + 1u64)
+            if target is .Object { .. } {
+                return .Some(merge_obj_siblings(target, source, k, true, defs, depth + 1u64))
+            }
+        }
+    }
+    .None
+}
+
+priv fn normalize_google_type_value(val: std.json.Value) -> (std.json.Value, bool) {
+    let .List { items } = val else { return (val.clone(), false) }
+    let has_null = false
+    let kept = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if item.as_str_view() == .Some("null") {
+            has_null = true
+        } else {
+            kept.push(item.clone())
+        }
+    }
+    if kept.len() == 1 {
+        (kept.get(0).clone(), has_null)
+    } else {
+        (.List { items: kept }, has_null)
+    }
+}
+
+priv fn normalize_google_object(
+    v: std.json.Value,
+    defs: Map<str, std.json.Value>,
+    depth: u64,
+) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    let out_keys = std.buf.new<str>()
+    let out_vals = std.buf.new<std.json.Value>()
+    let add_nullable = false
+    let has_nullable = false
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        let k = keys.get(i)
+        if is_forbidden_google_keyword(k) { continue }
+        let val = values.get(i)
+        if k == "nullable" { has_nullable = true }
+        let (next_val, saw_null) = normalize_google_field(k, val, defs, depth)
+        if saw_null { add_nullable = true }
+        out_keys.push(k.clone())
+        out_vals.push(next_val)
+    }
+    if add_nullable && !has_nullable {
+        out_keys.push("nullable")
+        out_vals.push(.Bool { value: true })
+    }
+    .Object { keys: out_keys, values: out_vals }
+}
+
+priv fn normalize_google_field(
+    k: str,
+    val: std.json.Value,
+    defs: Map<str, std.json.Value>,
+    depth: u64,
+) -> (std.json.Value, bool) {
+    if k == "type" {
+        return normalize_google_type_value(val)
+    }
+    if k == "properties" {
+        return (normalize_google_props(val, defs, depth), false)
+    }
+    (normalize_google_node(val, defs, depth), false)
+}
+
+priv fn normalize_google_node(
+    v: std.json.Value,
+    defs: Map<str, std.json.Value>,
+    depth: u64,
+) -> std.json.Value {
+    match v {
+        .Object { .. } => {
+            if try_inline_google_ref(v, defs, depth) is .Some(inlined) {
+                return inlined
+            }
+            if try_collapse_nullable_union(v, defs, depth) is .Some(collapsed) {
+                return collapsed
+            }
+            normalize_google_object(v, defs, depth)
+        }
+        .List { items } => {
+            let out_items = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                out_items.push(normalize_google_node(items.get(i), defs, depth))
+            }
+            .List { items: out_items }
+        }
+        other => other.clone()
+    }
+}
+
+priv fn normalize_google_props(
+    v: std.json.Value,
+    defs: Map<str, std.json.Value>,
+    depth: u64,
+) -> std.json.Value {
     match v {
         .Object { keys, values } => {
             let out_keys = std.buf.new<str>()
             let out_vals = std.buf.new<std.json.Value>()
             let n = std.num.min<u64>(keys.len(), values.len())
             for i in 0..n {
-                let k = keys.get(i)
-                if k == "additionalProperties"
-                    || k == "$$schema"
-                    || k == "default"
-                    || k == "title"
-                    || k == "$$defs"
-                    || k == "definitions"
-                {
-                    continue
-                }
-                out_keys.push(k.clone())
-                out_vals.push(normalize_schema_google(values.get(i)))
+                out_keys.push(keys.get(i).clone())
+                out_vals.push(normalize_google_node(values.get(i), defs, depth))
             }
             .Object { keys: out_keys, values: out_vals }
         }
-        .List { items } => {
-            let out_items = std.buf.new<std.json.Value>()
-            for i in 0..items.len() {
-                out_items.push(normalize_schema_google(items.get(i)))
-            }
-            .List { items: out_items }
-        }
-        other => other.clone()
+        other => normalize_google_node(other, defs, depth)
     }
 }
 

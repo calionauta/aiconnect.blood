@@ -25,6 +25,7 @@ pub fn stream_text(
 
     let text_buf = std.text.Builder.new()
     let reasoning_buf = std.text.Builder.new()
+    let reasoning_sig_buf = std.text.Builder.new()
     let indexed_calls: Vec<(u64, ToolCall)> = []
     let usage = Usage {}
     let finish = FinishReason.Unknown
@@ -35,6 +36,7 @@ pub fn stream_text(
         match ev {
             .TextDelta(t) => text_buf.push_str(t)
             .ReasoningDelta(r) => reasoning_buf.push_str(r)
+            .ReasoningSignatureDelta(sig) => reasoning_sig_buf.push_str(sig)
             .ToolCallDelta { index, id, name, arguments_delta } => {
                 let pos_opt: Option<u64> = .None
                 for j in 0..indexed_calls.len() {
@@ -64,11 +66,8 @@ pub fn stream_text(
             .UsageUpdate(u) => {
                 if u.input_tokens > 0 { usage.input_tokens = u.input_tokens }
                 if u.output_tokens > 0 { usage.output_tokens = u.output_tokens }
-                if u.total_tokens > 0 {
-                    usage.total_tokens = u.total_tokens
-                } else {
-                    usage.total_tokens = usage.input_tokens + usage.output_tokens
-                }
+                let sum = usage.input_tokens + usage.output_tokens
+                usage.total_tokens = if u.total_tokens > sum { u.total_tokens } else { sum }
                 if u.reasoning_tokens > 0 { usage.reasoning_tokens = u.reasoning_tokens }
                 if u.cache_read_tokens > 0 { usage.cache_read_tokens = u.cache_read_tokens }
                 if u.cache_write_tokens > 0 { usage.cache_write_tokens = u.cache_write_tokens }
@@ -101,10 +100,11 @@ pub fn stream_text(
 
     let text = text_buf.finish()
     let reasoning = reasoning_buf.finish()
+    let reasoning_sig = reasoning_sig_buf.finish()
     if finish == .Unknown {
         finish = if !calls.is_empty() { .ToolCalls } else { .Stop }
     }
-    let resp_msg = build_assistant_message(reasoning, text, calls)
+    let resp_msg = build_assistant_message(reasoning, text, calls, reasoning_sig)
     GenerateResponse {
         text,
         reasoning,
@@ -154,7 +154,7 @@ pub fn generate_object<T: std.Json + std.JsonSchema>(
             } else {
                 ""
             }),
-            Message.assistant(resp.text.clone()),
+            Message.assistant(resp.text),
             Message.user(repair_instruction),
         ],
         temperature: req.temperature,
@@ -164,6 +164,8 @@ pub fn generate_object<T: std.Json + std.JsonSchema>(
         response_schema: req.response_schema.clone(),
         reasoning_effort: req.reasoning_effort.clone(),
         prompt_caching: req.prompt_caching,
+        prompt_cache_key: req.prompt_cache_key.clone(),
+        prompt_caching_system_only: req.prompt_caching_system_only,
         model_override: req.model_override.clone(),
     }
     let repaired = Ai.generate(model, repair_req)?
@@ -290,18 +292,37 @@ pub fn decide(
     state_json: str,
     questions: Vec<DecisionQuestion>,
 ) -> DecisionResult needs { http.Client, std.sys.Clock } fails { AiError } {
-    match try call_decision_once(primary, state_json, questions) {
+    match call_decision_counted(primary, state_json, questions) {
         .Ok(res) => return res
-        .Err(primary_err) => {
+        .Err((primary_err, primary_attempts)) => {
             if fallback is .Some(fb) {
-                if AiError.is_fallback_eligible(primary_err) {
-                    let res = call_decision_once(fb, state_json, questions)?
-                    res.used_fallback = true
-                    return res
+                if is_decision_fallback_eligible(primary_err, primary.fallback_on_decode_error) {
+                    match call_decision_counted(fb, state_json, questions) {
+                        .Ok(res) => {
+                            let out = move res
+                            out.used_fallback = true
+                            out.attempts = primary_attempts + out.attempts
+                            return move out
+                        }
+                        .Err((fb_err, _)) => fail fb_err
+                    }
                 }
             }
             fail primary_err
         }
+    }
+}
+
+priv fn is_decision_fallback_eligible(err: AiError, fallback_on_decode_error: bool) -> bool {
+    if AiError.is_fallback_eligible(err) {
+        return true
+    }
+    if !fallback_on_decode_error {
+        return false
+    }
+    match err {
+        .InvalidResponse { .. } | .DecodeFailed { .. } | .Http { .. } => true
+        _ => false
     }
 }
 
@@ -311,40 +332,49 @@ priv fn is_google_api_host(base_url: str) -> bool {
         || lower.contains("aiplatform.googleapis.com")
 }
 
-priv fn call_decision_once(
+priv fn call_decision_counted(
     cfg: DecisionConfig,
     state_json: str,
     questions: Vec<DecisionQuestion>,
-) -> DecisionResult needs { http.Client, std.sys.Clock } fails { AiError } {
-    aiconnect.decision.validate(cfg, questions)?
+) -> Result<DecisionResult, (AiError, u64)> needs { http.Client, std.sys.Clock } {
+    if (try aiconnect.decision.validate(cfg, questions)) is .Err(err) {
+        return .Err((err, 0u64))
+    }
     let model = if cfg.model.trim().is_empty() {
         aiconnect.decision.default_model(cfg.protocol)
     } else {
         cfg.model.trim().clone()
     }
     let url = aiconnect.decision.endpoint_for(cfg.base_url, cfg.protocol)
-    let body = aiconnect.decision.encode_request(cfg, state_json, questions)
+    let body = match try aiconnect.decision.encode_request(cfg, state_json, questions) {
+        .Ok(b) => b
+        .Err(err) => return .Err((err, 0u64))
+    }
     let provider_hint = match cfg.protocol {
         .GeminiDecisions => if is_google_api_host(cfg.base_url) { ProviderKind.Google } else { ProviderKind.Compat }
         _ => ProviderKind.OpenAI
     }
-    let (raw_body, attempts) = aiconnect.transport.post_json_with_retry(
+    let timeouts = aiconnect.transport.TimeoutConfig { timeout_ms: cfg.timeout_ms }
+    let (raw_body, attempts) = match aiconnect.transport.post_json_with_retry_counted(
         url,
         body,
         provider_hint,
         cfg.api_key,
         [],
-        cfg.timeout_ms,
+        timeouts,
         cfg.max_retries,
-        700u64,
+        cfg.retry_base_ms,
         cfg.max_retry_ms,
-    )?
+    ) {
+        .Ok(res) => res
+        .Err((err, count)) => return .Err((err, count))
+    }
     match aiconnect.decision.decode_response(cfg.protocol, raw_body, questions, model) {
         .Ok(res) => {
             let out = move res
             out.attempts = attempts
-            move out
+            .Ok(move out)
         }
-        .Err(err) => fail err
+        .Err(err) => .Err((err, attempts))
     }
 }
