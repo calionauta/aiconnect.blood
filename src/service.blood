@@ -651,6 +651,7 @@ priv fn has_rejection_phrase(lower: str) -> bool {
         || lower.contains("not allowed")
         || lower.contains("extra_forbidden")
         || lower.contains("only the default")
+        || lower.contains("must be one of")
 }
 
 priv fn is_param_rejected(lower: str, name: str) -> bool {
