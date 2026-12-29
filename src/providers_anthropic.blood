@@ -421,6 +421,7 @@ pub fn decode_response(
         finish_reason: fr,
         model,
         provider: "anthropic",
+        wire: .Some(.Anthropic),
         attempts: 1,
         steps: 1,
         raw_body: raw_body.clone(),

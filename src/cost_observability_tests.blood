@@ -559,7 +559,7 @@ test "gateway headers resolve cost and request_id priority with body zero cost w
             SeqReply {
                 status: 200,
                 body: zero_body,
-                headers: [("x-litellm-response-cost", "0.50"), ("x-request-id", "hdr-ignored")],
+                headers: [("x-litellm-response-cost", "0.50"), ("x-request-id", "hdr-win-unary")],
             },
             SeqReply {
                 status: 200,
@@ -594,7 +594,7 @@ test "gateway headers resolve cost and request_id priority with body zero cost w
 
         let r3 = aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("3"))?
         assert r3.cost == .Some(aiconnect.Cost.reported(0u64))
-        assert r3.request_id == "req-1"
+        assert r3.request_id == "hdr-win-unary"
 
         let s1 = aiconnect.stream_text(model, aiconnect.GenerateRequest.prompt("4"), |_| true)?
         assert s1.cost == .Some(aiconnect.Cost.reported(3_000_000u64))
@@ -1106,7 +1106,7 @@ test "decide captures usage, cost, and request_id across protocols with header f
             SeqReply {
                 status: 200,
                 body: s1_body,
-                headers: [("x-litellm-response-cost", "0.0011"), ("x-oneapi-request-id", "one-ignored")],
+                headers: [("x-litellm-response-cost", "0.0011"), ("x-oneapi-request-id", "one-hdr-win")],
             },
             SeqReply {
                 status: 200,
@@ -1129,7 +1129,7 @@ test "decide captures usage, cost, and request_id across protocols with header f
         assert aiconnect.PriceCatalog.estimate_decision(cat, gem) == .Some(aiconnect.Cost.estimated(200_000u64))
 
         let s1 = aiconnect.decide(aiconnect.DecisionConfig { protocol: .SystemOne, base_url: "https://s1.test/v1", api_key: "k" }, .None, "{}", qs)?
-        assert s1.request_id == "dec-s1-1"
+        assert s1.request_id == "one-hdr-win"
         assert s1.usage.input_tokens == 30u64
         assert s1.cost == .Some(aiconnect.Cost.reported(1_100_000u64))
 
@@ -1200,7 +1200,7 @@ test "Ai.Cost.generate uses backup wire formula on unary cross-wire fallback and
         assert resp.cost == .Some(aiconnect.Cost.estimated(13_500_000u64))
     }
 
-    // 3. Ai.Stub .Stream reply via generate_text carries reported_cost_nano_usd: .Some(0) with cost: .None.
+    // 3. Ai.Stub .Stream reply via generate_text populates reported zero cost matching open_stream.
     provide {
         aiconnect.Pricing.Static(cat),
         aiconnect.Ai.Stub([
@@ -1220,6 +1220,295 @@ test "Ai.Cost.generate uses backup wire formula on unary cross-wire fallback and
     } {
         let resp = aiconnect.generate_text(primary, req)?
         assert resp.usage.reported_cost_nano_usd == .Some(0u64)
+        assert resp.cost == .Some(aiconnect.Cost.reported(0u64, .Some(4_000u64)))
+    }
+
+    // 4. Ai.Stub .Response carrying reported_cost_nano_usd: .Some(0) with cost: .None must not be overwritten by Ai.Cost.
+    provide {
+        aiconnect.Pricing.Static(cat),
+        aiconnect.Ai.Stub([
+            .Response(aiconnect.GenerateResponse {
+                usage: aiconnect.Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    total_tokens: 15,
+                    reported_cost_nano_usd: .Some(0u64),
+                },
+                model: "gpt-4o-mini",
+                provider: "openai",
+            }),
+        ]),
+        aiconnect.Ai.Cost,
+    } {
+        let resp = aiconnect.generate_text(primary, req)?
+        assert resp.usage.reported_cost_nano_usd == .Some(0u64)
         assert resp.cost is .None
     }
 }
+
+test "Ai.Cost.generate uses backup wire on unary cross-wire fallback to custom provider_id" {
+    let cat = aiconnect.PriceCatalog.from_entries([
+        ("my-anthropic-gw", "claude-sonnet-4", aiconnect.ModelPrice {
+            input_per_mtok: 4.0,
+            output_per_mtok: 20.0,
+            cache_read_per_mtok: .Some(1.0),
+            cache_write_per_mtok: .Some(5.0),
+        }),
+    ])
+    let primary = test_openai_model()?.with_max_retries(0)
+    let custom_ant = aiconnect.Model.from_profile_with_key(
+        aiconnect.ProviderProfile {
+            id: "my-anthropic-gw",
+            wire: .Anthropic,
+            base_url: "https://ant-gw.example",
+            auth: .Bearer,
+        },
+        "claude-sonnet-4",
+        "gw-key",
+    )?.with_max_retries(0)
+    let ant_body = r#"{"id":"msg_gw_1","model":"claude-sonnet-4","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1000,"output_tokens":400,"cache_read_input_tokens":500,"cache_creation_input_tokens":200}}"#
+
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 503, body: r#"{"error":{"message":"down"}}"# },
+            SeqReply { status: 200, body: ant_body },
+        ]),
+        aiconnect.Pricing.Static(cat),
+        aiconnect.Ai.Live,
+        aiconnect.Ai.Fallback(custom_ant),
+        aiconnect.Ai.Cost,
+    } {
+        let resp = aiconnect.generate_text(primary, aiconnect.GenerateRequest.prompt("hi"))?
+        assert resp.used_fallback
+        assert resp.provider == "my-anthropic-gw"
+        assert resp.wire == .Some(.Anthropic)
+        // Anthropic: 1000*4 + 500*1 + 200*5 + 400*20 = 13_500 -> 13_500_000 (OpenAI bug gives 11_500_000)
+        assert resp.cost == .Some(aiconnect.Cost.estimated(13_500_000u64))
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "ProviderProfile.pricing_provider drives Pricing lookup while logs and CallRecord keep profile id" {
+    let cat = aiconnect.PriceCatalog.from_entries([
+        ("openai", "gpt-4o-mini", aiconnect.ModelPrice { input_per_mtok: 10.0, output_per_mtok: 20.0 }),
+        ("anthropic", "claude-sonnet-4", aiconnect.ModelPrice { input_per_mtok: 4.0, output_per_mtok: 20.0, cache_read_per_mtok: .Some(1.0), cache_write_per_mtok: .Some(5.0) }),
+    ])
+    let primary = aiconnect.Model.from_profile_with_key(
+        aiconnect.ProviderProfile {
+            id: "my-gateway",
+            wire: .Compat,
+            base_url: "https://gw.example/v1",
+            auth: .Bearer,
+            pricing_provider: "openai",
+        },
+        "gpt-4o-mini",
+        "gw-k",
+    )?.with_max_retries(0)
+    let backup = aiconnect.Model.from_profile_with_key(
+        aiconnect.ProviderProfile {
+            id: "my-ant-gw",
+            wire: .Anthropic,
+            base_url: "https://ant-gw.example",
+            auth: .Bearer,
+            pricing_provider: "anthropic",
+        },
+        "claude-sonnet-4",
+        "ant-k",
+    )?.with_max_retries(0)
+    let oa_body = r#"{"id":"u1","model":"gpt-4o-mini","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}}"#
+    let ant_sse = sse_join([
+        r#"data: {"type":"message_start","message":{"id":"ms1","model":"claude-sonnet-4","usage":{"input_tokens":1000,"output_tokens":0,"cache_read_input_tokens":500,"cache_creation_input_tokens":200}}}"#,
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":400}}"#,
+        r#"data: {"type":"message_stop"}"#,
+    ])
+
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: oa_body },
+            SeqReply { status: 503, body: r#"{"error":{"message":"down"}}"# },
+            SeqReply { status: 200, body: ant_sse, headers: [("content-type", "text/event-stream")] },
+        ]),
+        aiconnect.Pricing.Static(cat),
+        ObsCapture,
+        aiconnect.Ai.Live,
+        aiconnect.Ai.Fallback(backup),
+        aiconnect.Ai.Cost,
+        aiconnect.Ai.Observe,
+    } {
+        std.sys.Clock.TestControl.reset()
+        let u = aiconnect.generate_text(primary, aiconnect.GenerateRequest.prompt("u"))?
+        assert u.provider == "my-gateway"
+        // 1000*10 + 500*20 = 20_000 -> 20_000_000
+        assert u.cost == .Some(aiconnect.Cost.estimated(20_000_000u64))
+
+        let s = aiconnect.stream_text(primary, aiconnect.GenerateRequest.prompt("s"), |_| true)?
+        assert s.provider == "my-ant-gw"
+        assert s.used_fallback
+        // Anthropic: 1000*4 + 500*1 + 200*5 + 400*20 = 13_500 -> 13_500_000
+        assert s.cost == .Some(aiconnect.Cost.estimated(13_500_000u64))
+
+        let recs = ObsCaptureCtrl.records()
+        assert recs.len() == 2
+        assert recs[0].provider == "my-gateway"
+        assert recs[1].provider == "my-ant-gw"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "from_models_dev_json infers native openai, anthropic, google, openrouter, and compat wires" {
+    let raw = r#"{
+        "openai": {"env": ["OPENAI_API_KEY"], "npm": "@ai-sdk/openai", "models": {}},
+        "anthropic": {"env": ["ANTHROPIC_API_KEY"], "npm": "@ai-sdk/anthropic", "models": {}},
+        "google": {"env": ["GOOGLE_API_KEY"], "npm": "@ai-sdk/google", "models": {}},
+        "openrouter": {"api": "https://openrouter.ai/api/v1", "env": ["OPENROUTER_API_KEY"], "npm": "@openrouter/ai-sdk-provider", "models": {}},
+        "third-party-oa": {"api": "https://tp.example/v1", "env": ["TP_KEY"], "npm": "@ai-sdk/openai", "models": {}}
+    }"#
+    let cat = aiconnect.PriceCatalog.from_models_dev_json(raw)?
+
+    let .Some(p_oa) = aiconnect.PriceCatalog.provider_profile(cat, "openai") else { assert false; return }
+    assert p_oa.wire == .OpenAI
+    let m_oa = aiconnect.Model.from_profile_with_key(p_oa, "gpt-6-luna", "sk-oa")?
+    assert aiconnect.Model.effective_base_url(m_oa) == "https://api.openai.com/v1"
+
+    let .Some(p_ant) = aiconnect.PriceCatalog.provider_profile(cat, "anthropic") else { assert false; return }
+    assert p_ant.wire == .Anthropic
+    let _ = aiconnect.Model.from_profile_with_key(p_ant, "claude-haiku-5-5", "sk-ant")?
+
+    let .Some(p_g) = aiconnect.PriceCatalog.provider_profile(cat, "google") else { assert false; return }
+    assert p_g.wire == .Google
+    let _ = aiconnect.Model.from_profile_with_key(p_g, "gemini-2.5-flash", "k-g")?
+
+    let .Some(p_or) = aiconnect.PriceCatalog.provider_profile(cat, "openrouter") else { assert false; return }
+    assert p_or.wire == .OpenRouter
+    let _ = aiconnect.Model.from_profile_with_key(p_or, "openai/gpt-4o-mini", "k-or")?
+
+    let .Some(p_tp) = aiconnect.PriceCatalog.provider_profile(cat, "third-party-oa") else { assert false; return }
+    assert p_tp.wire == .Compat
+    let _ = aiconnect.Model.from_profile_with_key(p_tp, "m1", "k-tp")?
+}
+
+test "parse_model_price prefers context tiers over legacy context_over_200k and ignores non-context tiers" {
+    let raw = r#"{
+        "opencode-go": {
+            "api": "https://opencode.ai/inference/go/openai/v1",
+            "env": ["OPENCODE_API_KEY"],
+            "npm": "@ai-sdk/openai-compatible",
+            "models": {
+                "gpt-6-luna": {
+                    "cost": {
+                        "input": 0.1,
+                        "output": 0.5,
+                        "tiers": [
+                            {"tier": {"type": "context", "size": 272000}, "input": 0.2, "output": 1.0},
+                            {"tier": {"type": "batch", "size": 1000}, "input": 99.0, "output": 99.0}
+                        ],
+                        "context_over_200k": {"input": 0.9, "output": 9.0}
+                    }
+                },
+                "legacy-200k": {
+                    "cost": {
+                        "input": 1.0,
+                        "output": 2.0,
+                        "context_over_200k": {"input": 3.0, "output": 6.0}
+                    }
+                }
+            }
+        }
+    }"#
+    let cat = aiconnect.PriceCatalog.from_models_dev_json(raw)?
+
+    // 250k prompt must use base rate (0.1/M -> 25_000_000 nano-USD), not shadowed 200k tier or batch tier.
+    assert aiconnect.PriceCatalog.estimate(
+        cat,
+        .Compat,
+        "opencode-go",
+        "gpt-6-luna",
+        aiconnect.Usage { input_tokens: 250_000 },
+    ) == .Some(aiconnect.Cost.estimated(25_000_000u64))
+
+    // 272_001 prompt activates the 272k context tier (0.2/M -> 54_400_200 nano-USD).
+    assert aiconnect.PriceCatalog.estimate(
+        cat,
+        .Compat,
+        "opencode-go",
+        "gpt-6-luna",
+        aiconnect.Usage { input_tokens: 272_001 },
+    ) == .Some(aiconnect.Cost.estimated(54_400_200u64))
+
+    // Legacy model with only context_over_200k still applies strictly above 200k.
+    assert aiconnect.PriceCatalog.estimate(
+        cat,
+        .Compat,
+        "opencode-go",
+        "legacy-200k",
+        aiconnect.Usage { input_tokens: 200_001 },
+    ) == .Some(aiconnect.Cost.estimated(600_003_000u64))
+}
+
+test "PriceCatalog Compat lookup resolves shared canonical entry and rejects ambiguity" {
+    let raw = r#"{
+        "openai": {
+            "models": {
+                "gpt-canon": {"cost": {"input": 0.15, "output": 0.6}},
+                "no-canon-cost": {"cost": {"input": 1.0, "output": 2.0}}
+            }
+        },
+        "proxy-a": {
+            "models": {
+                "gpt-canon": {"canonical_model_id": "openai/gpt-canon", "cost": {"input": 0.2, "output": 0.8}},
+                "conflict-m": {"canonical_model_id": "openai/gpt-canon", "cost": {"input": 1.0, "output": 2.0}},
+                "no-canon-cost": {"cost": {"input": 1.0, "output": 2.0}},
+                "missing-canon": {"canonical_model_id": "openai/absent", "cost": {"input": 1.0, "output": 2.0}}
+            }
+        },
+        "proxy-b": {
+            "models": {
+                "gpt-canon": {"canonical_model_id": "openai/gpt-canon", "cost": {"input": 0.3, "output": 1.0}},
+                "conflict-m": {"canonical_model_id": "zhipuai/other", "cost": {"input": 2.0, "output": 4.0}},
+                "missing-canon": {"canonical_model_id": "openai/absent", "cost": {"input": 1.5, "output": 3.0}}
+            }
+        },
+        "zhipuai": {
+            "models": {
+                "other": {"cost": {"input": 2.0, "output": 4.0}}
+            }
+        }
+    }"#
+    let cat = aiconnect.PriceCatalog.from_models_dev_json(raw)?
+    let one_m = aiconnect.Usage { input_tokens: 1_000_000 }
+
+    // Unanimous canonical root (even though openai/gpt-canon omits canonical_model_id).
+    assert aiconnect.PriceCatalog.estimate(cat, .Compat, "compat", "gpt-canon", one_m)
+        == .Some(aiconnect.Cost.estimated(150_000_000u64))
+    // Conflicting canonicals remain None.
+    assert aiconnect.PriceCatalog.lookup(cat, "compat", "conflict-m") is .None
+    // Unrelated non-canonical duplicates remain None.
+    assert aiconnect.PriceCatalog.lookup(cat, "compat", "no-canon-cost") is .None
+    // Canonical target missing from cost entries remains None.
+    assert aiconnect.PriceCatalog.lookup(cat, "compat", "missing-canon") is .None
+}
+
+test "Pricing.ModelsDev sends Accept, User-Agent, and large max_response_bytes budget" {
+    let body = r#"{"openai":{"env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai","models":{"m1":{"cost":{"input":2.0,"output":4.0}}}}}"#
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(.empty()),
+        SeqHttp([SeqReply { status: 200, body }]),
+        aiconnect.Pricing.ModelsDev(aiconnect.ModelsDevConfig { url: "https://models.dev.test/api.json" }),
+    } {
+        std.sys.Clock.TestControl.reset()
+        let _ = aiconnect.Pricing.estimate(.OpenAI, "openai", "m1", aiconnect.Usage { input_tokens: 100 })
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].headers.get("accept") == .Some("application/json")
+        assert reqs[0].headers.get("user-agent") == .Some("aiconnect.blood")
+        assert reqs[0].max_response_bytes == 33_554_432u64
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+

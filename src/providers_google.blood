@@ -513,6 +513,7 @@ priv fn decode_response_value(
         finish_reason: mapped_finish,
         model: model.clone(),
         provider: "google",
+        wire: .Some(.Google),
         attempts: 1,
         steps: 1,
         raw_body: raw_body.clone(),

@@ -261,6 +261,7 @@ pub fn ProviderProfile.with_requires_api_key(move p: ProviderProfile, required: 
 pub struct Model {
     pub provider: ProviderKind,
     pub provider_id: str = "",
+    pub pricing_provider: str = "",
     pub auth: AuthScheme = .ProviderDefault,
     pub model: str,
     pub base_url: str = "",
@@ -296,6 +297,11 @@ pub fn Model.new(provider: ProviderKind, model: str) -> ModelBuilder {
 
 pub fn ModelBuilder.with_provider_id(move b: ModelBuilder, provider_id: str) -> ModelBuilder {
     b.inner.provider_id = provider_id.trim().clone()
+    move b
+}
+
+pub fn ModelBuilder.with_pricing_provider(move b: ModelBuilder, pricing_provider: str) -> ModelBuilder {
+    b.inner.pricing_provider = pricing_provider.trim().clone()
     move b
 }
 
@@ -394,6 +400,7 @@ priv fn build_profile_model(
     let m = Model {
         provider: profile.wire,
         provider_id: pid,
+        pricing_provider: profile.pricing_provider.trim().clone(),
         auth: profile.auth,
         model: trimmed_model.clone(),
         base_url: base_url.trim().clone(),
@@ -494,6 +501,11 @@ pub fn Model.with_provider_id(move m: Model, provider_id: str) -> Model {
     move m
 }
 
+pub fn Model.with_pricing_provider(move m: Model, pricing_provider: str) -> Model {
+    m.pricing_provider = pricing_provider.trim().clone()
+    move m
+}
+
 pub fn Model.with_auth(move m: Model, auth: AuthScheme) -> Model {
     m.auth = auth
     move m
@@ -557,6 +569,12 @@ pub fn Model.with_capabilities(move m: Model, caps: ModelCapabilities) -> Model 
 pub fn Model.effective_provider_id(m: Model) -> str {
     let pid = m.provider_id.trim()
     if !pid.is_empty() { pid.clone() } else { ProviderKind.as_str(m.provider) }
+}
+
+/// Return the pricing lookup provider identifier (`pricing_provider` if non-blank, else `effective_provider_id`).
+pub fn Model.effective_pricing_provider(m: Model) -> str {
+    let pp = m.pricing_provider.trim()
+    if !pp.is_empty() { pp.clone() } else { Model.effective_provider_id(m) }
 }
 
 pub fn Model.effective_base_url(m: Model) -> str {
@@ -1123,6 +1141,8 @@ pub struct GenerateResponse {
     pub finish_reason: FinishReason = .Unknown,
     pub model: str = "",
     pub provider: str = "",
+    pub wire: Option<ProviderKind> = .None,
+    pub pricing_provider: str = "",
     pub used_fallback: bool = false,
     pub attempts: u64 = 1,
     pub steps: u64 = 1,

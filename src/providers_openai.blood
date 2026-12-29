@@ -292,6 +292,10 @@ pub fn decode_response(
         finish_reason: fr,
         model,
         provider: provider_name.clone(),
+        wire: match try aiconnect.ProviderKind.parse(provider_name) {
+            .Ok(w) => .Some(w)
+            .Err(_) => .None
+        },
         attempts: 1,
         steps: 1,
         raw_body: raw_body.clone(),

@@ -14,6 +14,7 @@ pub linear struct StreamHandle {
     priv pending_first: Option<StreamEvent> = .None,
     priv resolved_wire: ProviderKind = .OpenAI,
     priv resolved_provider: str = "",
+    priv resolved_pricing_provider: str = "",
     priv resolved_model: str = "",
     priv request_id: str = "",
     priv service_tier: str = "",
@@ -33,9 +34,19 @@ pub fn StreamHandle.ttft_ms(h: StreamHandle) -> u64 {
     h.ttft_ms
 }
 
+/// Wire protocol family for the endpoint serving this stream.
+pub fn StreamHandle.resolved_wire(h: StreamHandle) -> ProviderKind {
+    h.resolved_wire
+}
+
 /// Effective provider identifier for the endpoint serving this stream.
 pub fn StreamHandle.resolved_provider(h: StreamHandle) -> str {
     h.resolved_provider.clone()
+}
+
+/// Effective pricing lookup provider identifier for the endpoint serving this stream.
+pub fn StreamHandle.resolved_pricing_provider(h: StreamHandle) -> str {
+    h.resolved_pricing_provider.clone()
 }
 
 /// Effective model identifier for the endpoint serving this stream.
@@ -855,13 +866,14 @@ priv fn decode_provider_response(
     }
 }
 
-/// Fill missing `request_id` and reported `cost` from HTTP response headers without overriding body values.
+/// Merge HTTP response metadata: header `request_id` wins over body `id`/`responseId`,
+/// while body `cost` (including reported `0`) wins over HTTP cost headers.
 pub fn resolve_response_meta(
     request_id: str,
     cost: Option<Cost>,
     resp_meta: aiconnect.transport.ResponseMeta,
 ) -> (str, Option<Cost>) {
-    let out_id = if request_id.trim().is_empty() && !resp_meta.request_id.is_empty() {
+    let out_id = if !resp_meta.request_id.is_empty() {
         resp_meta.request_id.clone()
     } else {
         request_id.clone()
@@ -883,6 +895,11 @@ priv fn live_generate_once(
     quirks: ModelQuirks,
 ) -> GenerateResponse needs { http.Client, std.sys.Clock } fails { AiError } {
     let (url, body, forced_tool) = encode_provider_request(model, model_id, req, false, quirks)
+    let retry_policy = aiconnect.transport.RetryPolicy {
+        max_retries: model.max_retries,
+        retry_base_ms: model.retry_base_ms,
+        max_retry_ms: model.max_retry_ms,
+    }
     let (raw_body, attempts, resp_meta) = match aiconnect.transport.post_json_with_retry_meta(
         url,
         body,
@@ -891,9 +908,7 @@ priv fn live_generate_once(
         model.api_key,
         headers,
         timeouts,
-        model.max_retries,
-        model.retry_base_ms,
-        model.max_retry_ms,
+        retry_policy,
     ) {
         .Ok(res) => res
         .Err((err, _)) => fail err
@@ -904,6 +919,8 @@ priv fn live_generate_once(
             let out = move resp
             out.attempts = attempts
             out.provider = Model.effective_provider_id(model)
+            out.wire = .Some(model.provider)
+            out.pricing_provider = Model.effective_pricing_provider(model)
             let (req_id, cost) = resolve_response_meta(out.request_id, out.cost, resp_meta)
             out.request_id = req_id
             out.cost = cost
@@ -924,6 +941,11 @@ priv fn live_open_stream_once(
     opened_ns: u64,
 ) -> StreamHandle needs { http.Client, std.sys.Clock } fails { AiError } {
     let (url, body, forced_tool) = encode_provider_request(model, model_id, req, true, quirks)
+    let retry_policy = aiconnect.transport.RetryPolicy {
+        max_retries: model.max_retries,
+        retry_base_ms: model.retry_base_ms,
+        max_retry_ms: model.max_retry_ms,
+    }
     let (opened, _) = aiconnect.transport.open_stream_with_retry_auth(
         url,
         body,
@@ -932,15 +954,14 @@ priv fn live_open_stream_once(
         model.api_key,
         headers,
         timeouts,
-        model.max_retries,
-        model.retry_base_ms,
-        model.max_retry_ms,
+        retry_policy,
     )?
     let (_, resp_headers, bh) = http.OpenedResponse.into_parts(move opened)
     let resp_meta = aiconnect.transport.extract_response_meta_from_headers(resp_headers)
     let h = live_insert_slot(store, model.provider, forced_tool, opened_ns, move bh)
     h.resolved_wire = model.provider
     h.resolved_provider = Model.effective_provider_id(model)
+    h.resolved_pricing_provider = Model.effective_pricing_provider(model)
     h.resolved_model = model_id.clone()
     h.request_id = resp_meta.request_id.clone()
     h.header_cost_nano_usd = resp_meta.header_cost_nano_usd
@@ -1266,15 +1287,19 @@ pub layer Ai.CircuitBreaker(move breaker: CircuitBreaker, backup: Option<Model>)
     }
 
     fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
-        if pop_handle_pending(mut handle) is .Some(ev) {
-            return .Some(ev)
-        }
-        Ai.next_event(mut handle)?
+        next_event_with_pending(mut handle)?
     }
 
     fn close_stream(move handle: StreamHandle) {
         Ai.close_stream(move handle)
     }
+}
+
+priv fn next_event_with_pending(mut handle: StreamHandle) -> Option<StreamEvent> needs { Ai } fails { AiError } {
+    if pop_handle_pending(mut handle) is .Some(ev) {
+        return .Some(ev)
+    }
+    Ai.next_event(mut handle)?
 }
 
 /// Middleware layer that retries eligible failures against `backup`, including pre-first-token stream errors.
@@ -1310,10 +1335,7 @@ pub layer Ai.Fallback(backup: Model): Ai needs { Ai } {
     }
 
     fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
-        if pop_handle_pending(mut handle) is .Some(ev) {
-            return .Some(ev)
-        }
-        Ai.next_event(mut handle)?
+        next_event_with_pending(mut handle)?
     }
 
     fn close_stream(move handle: StreamHandle) {
@@ -1440,6 +1462,58 @@ priv fn chain_exhausted_error(errors: Vec<str>) -> AiError {
     }
 }
 
+priv struct ChainAttempt {
+    target: Model,
+    req: GenerateRequest,
+    key: str,
+    label: str,
+    is_backup: bool,
+}
+
+priv fn chain_prepare_attempt(
+    store: view std.sync.Shared<std.sync.Mutex<FallbackChainState>>,
+    model: Model,
+    req: GenerateRequest,
+    backups: Vec<Model>,
+    idx: u64,
+    mut errors: Vec<str>,
+) -> Option<ChainAttempt> needs { std.sys.Clock } {
+    let is_backup = idx > 0u64
+    let target = if is_backup { backups[idx - 1u64] } else { model }
+    let target_req = if is_backup { adapt_request_for_backup(target, req) } else { req }
+    let model_id = resolve_model_id(target, target_req)
+    let key = model_memo_key(target, model_id)
+    let label = "${Model.effective_provider_id(target)}/$model_id"
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    if !chain_allow(store, key, now_ms) {
+        append_chain_error(mut errors, label, "circuit breaker open")
+        return .None
+    }
+    .Some(ChainAttempt {
+        target: target.clone(),
+        req: target_req.clone(),
+        key,
+        label,
+        is_backup,
+    })
+}
+
+priv fn chain_handle_error(
+    store: view std.sync.Shared<std.sync.Mutex<FallbackChainState>>,
+    key: str,
+    label: str,
+    err: AiError,
+    mut errors: Vec<str>,
+) needs { std.sys.Clock } fails { AiError } {
+    if AiError.is_fallback_eligible(err) {
+        chain_record_failure(store, key, std.sys.Clock.now() / 1_000_000u64)
+        append_chain_error(mut errors, label, AiError.message(err))
+    } else {
+        chain_release_probe(store, key)
+        fail err.clone()
+    }
+}
+
 /// Ordered multi-model failover middleware with independent per-target circuit breakers.
 /// Skips open circuits in 0ms and supports both unary generation and pre-first-token stream failover.
 pub layer Ai.FallbackChain(backups: Vec<Model>, cfg: CircuitBreakerConfig): Ai needs { Ai, std.sys.Clock } {
@@ -1450,35 +1524,19 @@ pub layer Ai.FallbackChain(backups: Vec<Model>, cfg: CircuitBreakerConfig): Ai n
         let errors: Vec<str> = []
         let total = 1u64 + backups.len()
         for idx in 0..total {
-            let is_backup = idx > 0u64
-            let target = if is_backup { backups[idx - 1u64] } else { model }
-            let target_req = if is_backup { adapt_request_for_backup(target, req) } else { req }
-            let model_id = resolve_model_id(target, target_req)
-            let key = model_memo_key(target, model_id)
-            let label = "${ProviderKind.as_str(target.provider)}/$model_id"
-            let now_ms = std.sys.Clock.now() / 1_000_000u64
-            if !chain_allow(chain_store, key, now_ms) {
-                append_chain_error(mut errors, label, "circuit breaker open")
+            let .Some(att) = chain_prepare_attempt(chain_store, model, req, backups, idx, mut errors) else {
                 continue
             }
-            match try Ai.generate(target, target_req) {
+            match try Ai.generate(att.target, att.req) {
                 .Ok(resp) => {
-                    chain_record_success(chain_store, key)
+                    chain_record_success(chain_store, att.key)
                     let out = move resp
-                    if is_backup {
+                    if att.is_backup {
                         out.used_fallback = true
                     }
                     return move out
                 }
-                .Err(err) => {
-                    if AiError.is_fallback_eligible(err) {
-                        chain_record_failure(chain_store, key, std.sys.Clock.now() / 1_000_000u64)
-                        append_chain_error(mut errors, label, AiError.message(err))
-                    } else {
-                        chain_release_probe(chain_store, key)
-                        fail err
-                    }
-                }
+                .Err(err) => chain_handle_error(chain_store, att.key, att.label, err, mut errors)?
             }
         }
         fail chain_exhausted_error(errors)
@@ -1488,41 +1546,22 @@ pub layer Ai.FallbackChain(backups: Vec<Model>, cfg: CircuitBreakerConfig): Ai n
         let errors: Vec<str> = []
         let total = 1u64 + backups.len()
         for idx in 0..total {
-            let is_backup = idx > 0u64
-            let target = if is_backup { backups[idx - 1u64] } else { model }
-            let target_req = if is_backup { adapt_request_for_backup(target, req) } else { req }
-            let model_id = resolve_model_id(target, target_req)
-            let key = model_memo_key(target, model_id)
-            let label = "${ProviderKind.as_str(target.provider)}/$model_id"
-            let now_ms = std.sys.Clock.now() / 1_000_000u64
-            if !chain_allow(chain_store, key, now_ms) {
-                append_chain_error(mut errors, label, "circuit breaker open")
+            let .Some(att) = chain_prepare_attempt(chain_store, model, req, backups, idx, mut errors) else {
                 continue
             }
-            match open_stream_peeked(target, target_req, is_backup) {
+            match open_stream_peeked(att.target, att.req, att.is_backup) {
                 .Ok(h) => {
-                    chain_record_success(chain_store, key)
+                    chain_record_success(chain_store, att.key)
                     return move h
                 }
-                .Err(err) => {
-                    if AiError.is_fallback_eligible(err) {
-                        chain_record_failure(chain_store, key, std.sys.Clock.now() / 1_000_000u64)
-                        append_chain_error(mut errors, label, AiError.message(err))
-                    } else {
-                        chain_release_probe(chain_store, key)
-                        fail err
-                    }
-                }
+                .Err(err) => chain_handle_error(chain_store, att.key, att.label, err, mut errors)?
             }
         }
         fail chain_exhausted_error(errors)
     }
 
     fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
-        if pop_handle_pending(mut handle) is .Some(ev) {
-            return .Some(ev)
-        }
-        Ai.next_event(mut handle)?
+        next_event_with_pending(mut handle)?
     }
 
     fn close_stream(move handle: StreamHandle) {
@@ -1671,13 +1710,23 @@ pub layer Ai.Cost: Ai needs { Ai, Pricing } {
         let resp = Ai.generate(model, req)?
         if resp.cost.is_none() && resp.usage.reported_cost_nano_usd.is_none() {
             let eff_prov = pick_non_empty(resp.provider, Model.effective_provider_id(model))
+            let pricing_prov = if !resp.pricing_provider.is_empty() {
+                resp.pricing_provider.clone()
+            } else if !resp.provider.is_empty() {
+                resp.provider.clone()
+            } else {
+                Model.effective_pricing_provider(model)
+            }
             let eff_model = pick_non_empty(resp.model, resolve_model_id(model, req))
-            let wire = match try ProviderKind.parse(eff_prov) {
-                .Ok(w) => w
-                .Err(_) => model.provider
+            let wire = match resp.wire {
+                .Some(w) => w
+                .None => match try ProviderKind.parse(eff_prov) {
+                    .Ok(w) => w
+                    .Err(_) => model.provider
+                }
             }
             let out = move resp
-            out.cost = Pricing.estimate(wire, eff_prov, eff_model, out.usage)
+            out.cost = Pricing.estimate(wire, pricing_prov, eff_model, out.usage)
             return move out
         }
         move resp
@@ -1685,10 +1734,13 @@ pub layer Ai.Cost: Ai needs { Ai, Pricing } {
 
     fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
         let h = Ai.open_stream(model, req)?
-        let eff_prov = pick_non_empty(h.resolved_provider, Model.effective_provider_id(model))
+        let pricing_prov = pick_non_empty(
+            h.resolved_pricing_provider,
+            pick_non_empty(h.resolved_provider, Model.effective_pricing_provider(model)),
+        )
         let eff_model = pick_non_empty(h.resolved_model, resolve_model_id(model, req))
         let wire = if !h.resolved_provider.is_empty() { h.resolved_wire } else { model.provider }
-        cost_record_open(cost_store, stream_key(h), wire, eff_prov, eff_model)
+        cost_record_open(cost_store, stream_key(h), wire, pricing_prov, eff_model)
         move h
     }
 
@@ -2121,10 +2173,28 @@ pub layer Ai.Stub(move replies: Vec<StubReply>): Ai, AiStubCtrl {
                 finish_reason: .Stop,
                 model: model_id,
                 provider: eff_prov,
+                wire: .Some(model.provider),
+                pricing_provider: Model.effective_pricing_provider(model),
                 attempts: 1,
                 steps: 1,
             }
-            .Response(r) => r
+            .Response(r) => {
+                let out = move r
+                if out.wire is .None {
+                    out.wire = if !out.provider.is_empty() {
+                        match try ProviderKind.parse(out.provider) {
+                            .Ok(w) => .Some(w)
+                            .Err(_) => .Some(model.provider)
+                        }
+                    } else {
+                        .Some(model.provider)
+                    }
+                }
+                if out.pricing_provider.is_empty() && (out.provider.is_empty() || out.provider == eff_prov) {
+                    out.pricing_provider = Model.effective_pricing_provider(model)
+                }
+                move out
+            }
             .Stream(evs) => {
                 let text_buf = std.text.Builder.new()
                 let reasoning_buf = std.text.Builder.new()
@@ -2145,14 +2215,23 @@ pub layer Ai.Stub(move replies: Vec<StubReply>): Ai, AiStubCtrl {
                 let text = text_buf.finish()
                 let reasoning = reasoning_buf.finish()
                 let reasoning_sig = reasoning_sig_buf.finish()
+                let cost = aiconnect.json.build_reported_cost(
+                    usage.reported_cost_nano_usd,
+                    usage.reported_list_cost_nano_usd,
+                    "",
+                    .None,
+                )
                 GenerateResponse {
                     text: text.clone(),
                     reasoning: reasoning.clone(),
                     response_messages: [build_assistant_message(reasoning, text, [], reasoning_sig)],
                     usage,
+                    cost,
                     finish_reason: finish,
                     model: model_id,
                     provider: eff_prov,
+                    wire: .Some(model.provider),
+                    pricing_provider: Model.effective_pricing_provider(model),
                     attempts: 1,
                     steps: 1,
                 }
@@ -2200,6 +2279,7 @@ pub layer Ai.Stub(move replies: Vec<StubReply>): Ai, AiStubCtrl {
             gen: 1u64,
             resolved_wire: model.provider,
             resolved_provider: eff_prov,
+            resolved_pricing_provider: Model.effective_pricing_provider(model),
             resolved_model: model_id,
             request_id: stub_req_id,
             service_tier: stub_tier,

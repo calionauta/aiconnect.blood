@@ -141,6 +141,7 @@ pub fn decode_response(raw_body: str, fallback_model: str) -> Result<aiconnect.G
         finish_reason: fr,
         model,
         provider: "ollama",
+        wire: .Some(.Ollama),
         attempts: 1,
         steps: 1,
         raw_body: raw_body.clone(),

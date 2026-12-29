@@ -294,7 +294,15 @@ pub fn classify_client_error(ce: http.ClientError) -> aiconnect.AiError {
     }
 }
 
-/// POST JSON with explicit auth scheme and timeout budgets, returning body, attempt count, and response metadata.
+/// Retry count and backoff parameters for HTTP transport calls.
+@derive(Eq, Show, Copy)
+pub struct RetryPolicy {
+    pub max_retries: u64 = 2,
+    pub retry_base_ms: u64 = 700,
+    pub max_retry_ms: u64 = 4_000,
+}
+
+/// POST JSON with explicit auth scheme, timeout budgets, and retry policy, returning body, attempt count, and response metadata.
 pub fn post_json_with_retry_meta(
     url: str,
     body: str,
@@ -303,10 +311,11 @@ pub fn post_json_with_retry_meta(
     api_key: str,
     extra_headers: Vec<(str, str)>,
     timeouts: TimeoutConfig,
-    max_retries: u64,
-    retry_base_ms: u64,
-    max_retry_ms: u64,
+    retry_policy: RetryPolicy,
 ) -> Result<(str, u64, ResponseMeta), (aiconnect.AiError, u64)> needs { http.Client, std.sys.Clock } {
+    let max_retries = retry_policy.max_retries
+    let retry_base_ms = retry_policy.retry_base_ms
+    let max_retry_ms = retry_policy.max_retry_ms
     let start_ns = std.sys.Clock.now()
     let attempt: u64 = 0
     loop {
@@ -382,9 +391,7 @@ pub fn post_json_with_retry_counted(
         api_key,
         extra_headers,
         timeouts,
-        max_retries,
-        retry_base_ms,
-        max_retry_ms,
+        RetryPolicy { max_retries, retry_base_ms, max_retry_ms },
     ) {
         .Ok((text, attempts, _)) => .Ok((text, attempts))
         .Err(e) => .Err(e)
@@ -471,7 +478,7 @@ priv fn wait_or_stop_retry(
     true
 }
 
-/// Open a streaming POST response via `http.Client.open` with explicit auth scheme and timeout budgets.
+/// Open a streaming POST response via `http.Client.open` with explicit auth scheme, timeout budgets, and retry policy.
 /// Only retries failures occurring before a 2xx response head is received.
 pub fn open_stream_with_retry_auth(
     url: str,
@@ -481,10 +488,11 @@ pub fn open_stream_with_retry_auth(
     api_key: str,
     extra_headers: Vec<(str, str)>,
     timeouts: TimeoutConfig,
-    max_retries: u64,
-    retry_base_ms: u64,
-    max_retry_ms: u64,
+    retry_policy: RetryPolicy,
 ) -> (http.OpenedResponse, u64) needs { http.Client, std.sys.Clock } fails { aiconnect.AiError } {
+    let max_retries = retry_policy.max_retries
+    let retry_base_ms = retry_policy.retry_base_ms
+    let max_retry_ms = retry_policy.max_retry_ms
     let start_ns = std.sys.Clock.now()
     let accept_sse = provider != .Ollama
     let attempt: u64 = 0
@@ -551,9 +559,7 @@ pub fn open_stream_with_retry_cfg(
         api_key,
         extra_headers,
         timeouts,
-        max_retries,
-        retry_base_ms,
-        max_retry_ms,
+        RetryPolicy { max_retries, retry_base_ms, max_retry_ms },
     )?
 }
 

@@ -84,7 +84,9 @@ pub fn stream_text(
 
     let used_fallback = StreamHandle.used_fallback(handle)
     let ttft_ms = StreamHandle.ttft_ms(handle)
+    let resolved_wire = StreamHandle.resolved_wire(handle)
     let resolved_provider = StreamHandle.resolved_provider(handle)
+    let resolved_pricing_provider = StreamHandle.resolved_pricing_provider(handle)
     let resolved_model = StreamHandle.resolved_model(handle)
     let request_id = StreamHandle.request_id(handle)
     let service_tier = StreamHandle.service_tier(handle)
@@ -116,7 +118,13 @@ pub fn stream_text(
         service_tier,
         finish_reason: finish,
         model: if !resolved_model.is_empty() { resolved_model } else { model_id },
-        provider: if !resolved_provider.is_empty() { resolved_provider } else { Model.effective_provider_id(model) },
+        provider: if !resolved_provider.is_empty() { resolved_provider.clone() } else { Model.effective_provider_id(model) },
+        wire: .Some(if !resolved_provider.is_empty() { resolved_wire } else { model.provider }),
+        pricing_provider: if !resolved_pricing_provider.is_empty() {
+            resolved_pricing_provider
+        } else {
+            Model.effective_pricing_provider(model)
+        },
         used_fallback,
         attempts: 1,
         steps: 1,
@@ -296,6 +304,8 @@ pub fn run_tools(
                         finish_reason: .Paused,
                         model: resp.model.clone(),
                         provider: resp.provider.clone(),
+                        wire: resp.wire,
+                        pricing_provider: resp.pricing_provider.clone(),
                         used_fallback,
                         attempts: total_attempts,
                         steps: step,
@@ -609,6 +619,11 @@ priv fn call_decision_counted(
         _ => ProviderKind.OpenAI
     }
     let timeouts = aiconnect.transport.TimeoutConfig { timeout_ms: cfg.timeout_ms }
+    let retry_policy = aiconnect.transport.RetryPolicy {
+        max_retries: cfg.max_retries,
+        retry_base_ms: cfg.retry_base_ms,
+        max_retry_ms: cfg.max_retry_ms,
+    }
     let (raw_body, attempts, resp_meta) = match aiconnect.transport.post_json_with_retry_meta(
         url,
         body,
@@ -617,9 +632,7 @@ priv fn call_decision_counted(
         cfg.api_key,
         [],
         timeouts,
-        cfg.max_retries,
-        cfg.retry_base_ms,
-        cfg.max_retry_ms,
+        retry_policy,
     ) {
         .Ok(res) => res
         .Err((err, count)) => return .Err((err, count))
