@@ -445,6 +445,23 @@ priv fn decode_candidate_parts(
     }
 }
 
+priv fn has_usage_data(u: aiconnect.Usage) -> bool {
+    let any_tok = u.total_tokens | u.input_tokens | u.output_tokens | u.cache_read_tokens | u.cache_write_tokens
+    any_tok != 0u64 || u.reported_cost_nano_usd.is_some()
+}
+
+priv fn capture_google_meta(val: std.json.Value, mut meta: aiconnect.SseMeta) {
+    if meta.request_id.is_empty() {
+        if aiconnect.json.get_str(val, "responseId") is .Some(rid) {
+            if !rid.is_empty() { meta.request_id = rid }
+        }
+    }
+    if val.get_view("usageMetadata") is .Some(u) {
+        let (_, _, bs) = aiconnect.json.extract_wire_cost(u)
+        if !bs.is_empty() { meta.billing_source = bs }
+    }
+}
+
 priv fn decode_response_value(
     val: std.json.Value,
     raw_body: str,
@@ -463,13 +480,14 @@ priv fn decode_response_value(
         return .Err(.InvalidResponse { message: "gemini response candidates array is empty", raw: raw_body.clone() })
     }
     let finish = aiconnect.json.get_str(first, "finishReason") ?? ""
+    let request_id = aiconnect.json.get_str(val, "responseId") ?? ""
     let text_buf = std.text.Builder.new()
     let reasoning_buf = std.text.Builder.new()
     let tool_calls: Vec<aiconnect.ToolCall> = []
     decode_candidate_parts(first, mut text_buf, mut reasoning_buf, mut tool_calls)
-    let usage = match val.get_view("usageMetadata") {
-        .Some(u) => decode_usage(u)
-        .None => aiconnect.Usage {}
+    let (usage, cost, _): (aiconnect.Usage, Option<aiconnect.Cost>, str) = match val.get_view("usageMetadata") {
+        .Some(u) => decode_usage_with_billing(u)
+        .None => (aiconnect.Usage {}, .None, "")
     }
     let mapped_finish = if !tool_calls.is_empty() {
         aiconnect.FinishReason.ToolCalls
@@ -490,20 +508,24 @@ priv fn decode_response_value(
         tool_calls,
         response_messages: [resp_msg],
         usage,
+        cost,
+        request_id,
         finish_reason: mapped_finish,
         model: model.clone(),
         provider: "google",
+        wire: .Some(.Google),
         attempts: 1,
         steps: 1,
         raw_body: raw_body.clone(),
     })
 }
 
-/// Decode one Gemini SSE event incrementally, maintaining a monotonic tool-call index across frames.
+/// Decode one Gemini SSE event incrementally, maintaining a monotonic tool-call index and capturing metadata in `meta`.
 /// Continues reading after `finishReason` so trailing `usageMetadata` frames are not dropped.
-pub fn decode_sse_frame_indexed(
+pub fn decode_sse_frame_indexed_with_meta(
     ev: http.SseEvent,
     mut tool_index: u64,
+    mut meta: aiconnect.SseMeta,
     mut out: Vec<aiconnect.StreamEvent>,
 ) -> bool {
     let data = ev.data.trim()
@@ -517,14 +539,15 @@ pub fn decode_sse_frame_indexed(
             return true
         }
     }
+    capture_google_meta(val, mut meta)
     let has_candidate = match val.get_view("candidates") {
         .Some(c) => c.len() > 0u64
         .None => false
     }
     if !has_candidate && check_prompt_feedback_block(val, data) is .None {
         if val.get_view("usageMetadata") is .Some(u) {
-            let usage = decode_usage(u)
-            if usage.total_tokens > 0 || usage.input_tokens > 0 || usage.output_tokens > 0 || usage.cache_read_tokens > 0 {
+            let (usage, _, _) = decode_usage_with_billing(u)
+            if has_usage_data(usage) {
                 out.push(.UsageUpdate(usage))
             }
             return false
@@ -532,29 +555,7 @@ pub fn decode_sse_frame_indexed(
     }
     match decode_response_value(val, data, "") {
         .Ok(resp) => {
-            if !resp.reasoning.is_empty() {
-                out.push(.ReasoningDelta(resp.reasoning))
-            }
-            if !resp.text.is_empty() {
-                out.push(.TextDelta(resp.text))
-            }
-            for i in 0..resp.tool_calls.len() {
-                let tc = resp.tool_calls[i]
-                let idx = tool_index
-                tool_index += 1u64
-                out.push(.ToolCallDelta {
-                    index: idx,
-                    id: tc.id.clone(),
-                    name: tc.name.clone(),
-                    arguments_delta: tc.arguments_json.clone(),
-                })
-            }
-            if resp.usage.total_tokens > 0 || resp.usage.input_tokens > 0 || resp.usage.output_tokens > 0 || resp.usage.cache_read_tokens > 0 {
-                out.push(.UsageUpdate(resp.usage))
-            }
-            if resp.finish_reason != .Unknown {
-                out.push(.Done(resp.finish_reason))
-            }
+            emit_sse_response(move resp, mut tool_index, mut out)
             false
         }
         .Err(err) => {
@@ -564,24 +565,70 @@ pub fn decode_sse_frame_indexed(
     }
 }
 
+priv fn emit_sse_response(
+    move resp: aiconnect.GenerateResponse,
+    mut tool_index: u64,
+    mut out: Vec<aiconnect.StreamEvent>,
+) {
+    if !resp.reasoning.is_empty() {
+        out.push(.ReasoningDelta(resp.reasoning))
+    }
+    if !resp.text.is_empty() {
+        out.push(.TextDelta(resp.text))
+    }
+    for i in 0..resp.tool_calls.len() {
+        let tc = resp.tool_calls[i]
+        let idx = tool_index
+        tool_index += 1u64
+        out.push(.ToolCallDelta {
+            index: idx,
+            id: tc.id.clone(),
+            name: tc.name.clone(),
+            arguments_delta: tc.arguments_json.clone(),
+        })
+    }
+    if has_usage_data(resp.usage) {
+        out.push(.UsageUpdate(resp.usage))
+    }
+    if resp.finish_reason != .Unknown {
+        out.push(.Done(resp.finish_reason))
+    }
+}
+
+/// Decode one Gemini SSE event incrementally, maintaining a monotonic tool-call index across frames.
+/// Continues reading after `finishReason` so trailing `usageMetadata` frames are not dropped.
+pub fn decode_sse_frame_indexed(
+    ev: http.SseEvent,
+    mut tool_index: u64,
+    mut out: Vec<aiconnect.StreamEvent>,
+) -> bool {
+    let meta = aiconnect.SseMeta {}
+    decode_sse_frame_indexed_with_meta(ev, mut tool_index, mut meta, mut out)
+}
+
 /// Decode one Gemini SSE event incrementally, appending normalized events into `out`.
 pub fn decode_sse_frame(ev: http.SseEvent, mut out: Vec<aiconnect.StreamEvent>) -> bool {
     let idx: u64 = 0u64
     decode_sse_frame_indexed(ev, mut idx, mut out)
 }
 
-priv fn decode_usage(u: std.json.Value) -> aiconnect.Usage {
-    let inp = aiconnect.json.get_u64(u, "promptTokenCount") ?? 0
-    let out = aiconnect.json.get_u64(u, "candidatesTokenCount") ?? 0
+priv fn decode_usage_with_billing(u: std.json.Value) -> (aiconnect.Usage, Option<aiconnect.Cost>, str) {
+    let inp = aiconnect.json.get_u64(u, "promptTokenCount") ?? 0u64
+    let out = aiconnect.json.get_u64(u, "candidatesTokenCount") ?? 0u64
     let tot = aiconnect.json.get_u64(u, "totalTokenCount") ?? (inp + out)
-    let thoughts = aiconnect.json.get_u64(u, "thoughtsTokenCount") ?? 0
-    let cached = aiconnect.json.get_u64(u, "cachedContentTokenCount") ?? 0
-    aiconnect.Usage {
+    let thoughts = aiconnect.json.get_u64(u, "thoughtsTokenCount") ?? 0u64
+    let cached = aiconnect.json.get_u64(u, "cachedContentTokenCount") ?? 0u64
+    let (cost_nano, list_nano, billing_source) = aiconnect.json.extract_wire_cost(u)
+    let usage = aiconnect.Usage {
         input_tokens: inp,
         output_tokens: out,
         total_tokens: tot,
         reasoning_tokens: thoughts,
         cache_read_tokens: cached,
-        cache_write_tokens: 0,
+        cache_write_tokens: 0u64,
+        reported_cost_nano_usd: cost_nano,
+        reported_list_cost_nano_usd: list_nano,
     }
+    let cost = aiconnect.json.build_reported_cost(cost_nano, list_nano, billing_source, .None)
+    (usage, cost, billing_source)
 }

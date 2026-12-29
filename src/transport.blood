@@ -73,11 +73,84 @@ priv fn floor_char_boundary(s: str, max_bytes: u64) -> u64 {
     idx
 }
 
-/// Build an authenticated `http.ClientRequest` with explicit timeout budgets.
-pub fn build_request_with_timeouts(
+/// Response header metadata captured before body decoding or streaming.
+@derive(Eq, Show)
+pub struct ResponseMeta {
+    pub request_id: str = "",
+    pub header_cost_nano_usd: Option<u64> = .None,
+}
+
+priv fn first_non_empty_header(headers: http.ClientHeaders, names: [str]) -> str {
+    for i in 0..names.len() {
+        if headers.get(names[i]) is .Some(v) {
+            let trimmed = v.trim()
+            if !trimmed.is_empty() {
+                return trimmed.clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Extract request identifier and optional reported cost from response headers.
+pub fn extract_response_meta_from_headers(headers: http.ClientHeaders) -> ResponseMeta {
+    let req_id_names: Vec<str> = ["x-request-id", "request-id", "anthropic-request-id", "x-oneapi-request-id"]
+    let cost_names: Vec<str> = ["x-litellm-response-cost", "x-litellm-response-cost-original"]
+    let request_id = first_non_empty_header(headers, req_id_names.view_of())
+    let cost_raw = first_non_empty_header(headers, cost_names.view_of())
+    ResponseMeta {
+        request_id,
+        header_cost_nano_usd: aiconnect.json.parse_usd_header(cost_raw),
+    }
+}
+
+/// Extract request identifier and optional reported cost from a `http.ClientResponse`.
+pub fn extract_response_meta_from_response(resp: http.ClientResponse) -> ResponseMeta {
+    extract_response_meta_from_headers(resp.headers)
+}
+
+priv fn apply_auth_header(
+    move req: http.ClientRequest,
+    provider: aiconnect.ProviderKind,
+    auth: aiconnect.AuthScheme,
+    key: str,
+) -> http.ClientRequest fails { aiconnect.AiError } {
+    if provider == .Anthropic {
+        req = try { req.with_header("anthropic-version", aiconnect.anthropic.ANTHROPIC_VERSION)? } catch {
+            _ => fail aiconnect.AiError.MissingConfig { message: "invalid anthropic-version header" }
+        }
+    }
+    if auth == .None || key.is_empty() {
+        return move req
+    }
+    let effective = match auth {
+        .ProviderDefault => match provider {
+            .Anthropic => aiconnect.AuthScheme.XApiKey
+            .Google => aiconnect.AuthScheme.XGoogApiKey
+            _ => aiconnect.AuthScheme.Bearer
+        }
+        other => other
+    }
+    match effective {
+        .XApiKey => try { req.with_header("x-api-key", key)? } catch {
+            _ => fail aiconnect.AiError.MissingConfig { message: "invalid x-api-key header" }
+        }
+        .XGoogApiKey => try { req.with_header("x-goog-api-key", key)? } catch {
+            _ => fail aiconnect.AiError.MissingConfig { message: "invalid x-goog-api-key header" }
+        }
+        .Bearer => try { req.with_bearer(key)? } catch {
+            _ => fail aiconnect.AiError.MissingConfig { message: "invalid bearer token header" }
+        }
+        _ => move req
+    }
+}
+
+/// Build an authenticated `http.ClientRequest` with explicit auth scheme and timeout budgets.
+pub fn build_request_with_auth(
     url: str,
     body: str,
     provider: aiconnect.ProviderKind,
+    auth: aiconnect.AuthScheme,
     api_key: str,
     extra_headers: Vec<(str, str)>,
     timeout: http.ClientTimeout,
@@ -91,33 +164,7 @@ pub fn build_request_with_timeouts(
             _ => fail aiconnect.AiError.MissingConfig { message: "invalid Accept header" }
         }
     }
-    let key = api_key.trim()
-    if !key.is_empty() {
-        req = match provider {
-            .Anthropic => {
-                let r1 = try { req.with_header("x-api-key", key)? } catch {
-                    _ => fail aiconnect.AiError.MissingConfig { message: "invalid x-api-key header" }
-                }
-                try { r1.with_header("anthropic-version", aiconnect.anthropic.ANTHROPIC_VERSION)? } catch {
-                    _ => fail aiconnect.AiError.MissingConfig { message: "invalid anthropic-version header" }
-                }
-            }
-            .Google => {
-                try { req.with_header("x-goog-api-key", key)? } catch {
-                    _ => fail aiconnect.AiError.MissingConfig { message: "invalid x-goog-api-key header" }
-                }
-            }
-            _ => {
-                try { req.with_bearer(key)? } catch {
-                    _ => fail aiconnect.AiError.MissingConfig { message: "invalid bearer token header" }
-                }
-            }
-        }
-    } else if provider == .Anthropic {
-        req = try { req.with_header("anthropic-version", aiconnect.anthropic.ANTHROPIC_VERSION)? } catch {
-            _ => fail aiconnect.AiError.MissingConfig { message: "invalid anthropic-version header" }
-        }
-    }
+    req = apply_auth_header(move req, provider, auth, api_key.trim())?
     for i in 0..extra_headers.len() {
         let (k, v) = extra_headers[i]
         req = try { req.with_header(k, v)? } catch {
@@ -125,6 +172,19 @@ pub fn build_request_with_timeouts(
         }
     }
     move req
+}
+
+/// Build an authenticated `http.ClientRequest` with explicit timeout budgets.
+pub fn build_request_with_timeouts(
+    url: str,
+    body: str,
+    provider: aiconnect.ProviderKind,
+    api_key: str,
+    extra_headers: Vec<(str, str)>,
+    timeout: http.ClientTimeout,
+    accept_sse: bool,
+) -> http.ClientRequest fails { aiconnect.AiError } {
+    build_request_with_auth(url, body, provider, .ProviderDefault, api_key, extra_headers, timeout, accept_sse)?
 }
 
 /// Build an authenticated `http.ClientRequest` for the target provider.
@@ -234,18 +294,28 @@ pub fn classify_client_error(ce: http.ClientError) -> aiconnect.AiError {
     }
 }
 
-/// POST JSON with explicit timeout budgets and return total attempts even on error.
-pub fn post_json_with_retry_counted(
+/// Retry count and backoff parameters for HTTP transport calls.
+@derive(Eq, Show, Copy)
+pub struct RetryPolicy {
+    pub max_retries: u64 = 2,
+    pub retry_base_ms: u64 = 700,
+    pub max_retry_ms: u64 = 4_000,
+}
+
+/// POST JSON with explicit auth scheme, timeout budgets, and retry policy, returning body, attempt count, and response metadata.
+pub fn post_json_with_retry_meta(
     url: str,
     body: str,
     provider: aiconnect.ProviderKind,
+    auth: aiconnect.AuthScheme,
     api_key: str,
     extra_headers: Vec<(str, str)>,
     timeouts: TimeoutConfig,
-    max_retries: u64,
-    retry_base_ms: u64,
-    max_retry_ms: u64,
-) -> Result<(str, u64), (aiconnect.AiError, u64)> needs { http.Client, std.sys.Clock } {
+    retry_policy: RetryPolicy,
+) -> Result<(str, u64, ResponseMeta), (aiconnect.AiError, u64)> needs { http.Client, std.sys.Clock } {
+    let max_retries = retry_policy.max_retries
+    let retry_base_ms = retry_policy.retry_base_ms
+    let max_retry_ms = retry_policy.max_retry_ms
     let start_ns = std.sys.Clock.now()
     let attempt: u64 = 0
     loop {
@@ -258,7 +328,7 @@ pub fn post_json_with_retry_counted(
             }, attempt))
         }
         let req_timeout = resolve_attempt_timeout(timeouts, attempt_budget)
-        let req = match try build_request_with_timeouts(url, body, provider, api_key, extra_headers, req_timeout, false) {
+        let req = match try build_request_with_auth(url, body, provider, auth, api_key, extra_headers, req_timeout, false) {
             .Ok(r) => move r
             .Err(err) => return .Err((err, attempt))
         }
@@ -274,7 +344,8 @@ pub fn post_json_with_retry_counted(
                     }, attempt + 1))
                 }
                 if resp.status >= 200 && resp.status < 300 {
-                    return .Ok((text, attempt + 1))
+                    let meta = extract_response_meta_from_response(resp)
+                    return .Ok((text, attempt + 1, meta))
                 }
                 let err = classify_http_error(
                     provider,
@@ -297,6 +368,33 @@ pub fn post_json_with_retry_counted(
                 attempt += 1
             }
         }
+    }
+}
+
+/// POST JSON with explicit timeout budgets and return total attempts even on error.
+pub fn post_json_with_retry_counted(
+    url: str,
+    body: str,
+    provider: aiconnect.ProviderKind,
+    api_key: str,
+    extra_headers: Vec<(str, str)>,
+    timeouts: TimeoutConfig,
+    max_retries: u64,
+    retry_base_ms: u64,
+    max_retry_ms: u64,
+) -> Result<(str, u64), (aiconnect.AiError, u64)> needs { http.Client, std.sys.Clock } {
+    match post_json_with_retry_meta(
+        url,
+        body,
+        provider,
+        .ProviderDefault,
+        api_key,
+        extra_headers,
+        timeouts,
+        RetryPolicy { max_retries, retry_base_ms, max_retry_ms },
+    ) {
+        .Ok((text, attempts, _)) => .Ok((text, attempts))
+        .Err(e) => .Err(e)
     }
 }
 
@@ -380,19 +478,21 @@ priv fn wait_or_stop_retry(
     true
 }
 
-/// Open a streaming POST response via `http.Client.open` with explicit timeout budgets.
+/// Open a streaming POST response via `http.Client.open` with explicit auth scheme, timeout budgets, and retry policy.
 /// Only retries failures occurring before a 2xx response head is received.
-pub fn open_stream_with_retry_cfg(
+pub fn open_stream_with_retry_auth(
     url: str,
     body: str,
     provider: aiconnect.ProviderKind,
+    auth: aiconnect.AuthScheme,
     api_key: str,
     extra_headers: Vec<(str, str)>,
     timeouts: TimeoutConfig,
-    max_retries: u64,
-    retry_base_ms: u64,
-    max_retry_ms: u64,
+    retry_policy: RetryPolicy,
 ) -> (http.OpenedResponse, u64) needs { http.Client, std.sys.Clock } fails { aiconnect.AiError } {
+    let max_retries = retry_policy.max_retries
+    let retry_base_ms = retry_policy.retry_base_ms
+    let max_retry_ms = retry_policy.max_retry_ms
     let start_ns = std.sys.Clock.now()
     let accept_sse = provider != .Ollama
     let attempt: u64 = 0
@@ -405,7 +505,7 @@ pub fn open_stream_with_retry_cfg(
             }
         }
         let req_timeout = resolve_attempt_timeout(timeouts, attempt_budget)
-        let req = build_request_with_timeouts(url, body, provider, api_key, extra_headers, req_timeout, accept_sse)?
+        let req = build_request_with_auth(url, body, provider, auth, api_key, extra_headers, req_timeout, accept_sse)?
         let res = try http.Client.open(req)
         match res {
             .Ok(opened) => {
@@ -436,6 +536,31 @@ pub fn open_stream_with_retry_cfg(
             }
         }
     }
+}
+
+/// Open a streaming POST response via `http.Client.open` with explicit timeout budgets.
+/// Only retries failures occurring before a 2xx response head is received.
+pub fn open_stream_with_retry_cfg(
+    url: str,
+    body: str,
+    provider: aiconnect.ProviderKind,
+    api_key: str,
+    extra_headers: Vec<(str, str)>,
+    timeouts: TimeoutConfig,
+    max_retries: u64,
+    retry_base_ms: u64,
+    max_retry_ms: u64,
+) -> (http.OpenedResponse, u64) needs { http.Client, std.sys.Clock } fails { aiconnect.AiError } {
+    open_stream_with_retry_auth(
+        url,
+        body,
+        provider,
+        .ProviderDefault,
+        api_key,
+        extra_headers,
+        timeouts,
+        RetryPolicy { max_retries, retry_base_ms, max_retry_ms },
+    )?
 }
 
 /// Open a streaming POST response via `http.Client.open` without buffering 2xx bodies.

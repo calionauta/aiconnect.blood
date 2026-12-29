@@ -1,0 +1,948 @@
+namespace aiconnect
+
+/// Default public catalog endpoint for model pricing and provider metadata.
+pub const DEFAULT_MODELS_DEV_URL: str = "https://models.dev/api.json?type=all"
+/// Default HTTP response byte cap for fetching the full models.dev catalog (~7.6 MiB uncompressed).
+pub const DEFAULT_MODELS_DEV_MAX_RESPONSE_BYTES: u64 = 33_554_432u64
+
+priv const MAX_ALIAS_HOPS: u64 = 4u64
+priv const DEFAULT_CONNECT_CAP_MS: u64 = 10_000u64
+priv const CONTEXT_OVER_200K_THRESHOLD: u64 = 200_000u64
+priv const MAX_NANO_USD_F64: f64 = 18_000_000_000_000_000_000.0
+priv const ERROR_RAW_SNIPPET_LIMIT: u64 = 512u64
+
+/// Context-size pricing tier active when prompt tokens strictly exceed `threshold_tokens`.
+/// Rates are expressed in USD per 1M tokens.
+@derive(Eq, Show)
+pub struct ContextPriceTier {
+    pub threshold_tokens: u64 = 0,
+    pub input_per_mtok: f64 = 0.0,
+    pub output_per_mtok: f64 = 0.0,
+    pub reasoning_per_mtok: Option<f64> = .None,
+    pub cache_read_per_mtok: Option<f64> = .None,
+    pub cache_write_per_mtok: Option<f64> = .None,
+}
+
+/// Per-model token pricing expressed in USD per 1M tokens.
+@derive(Eq, Show)
+pub struct ModelPrice {
+    pub input_per_mtok: f64 = 0.0,
+    pub output_per_mtok: f64 = 0.0,
+    pub reasoning_per_mtok: Option<f64> = .None,
+    pub cache_read_per_mtok: Option<f64> = .None,
+    pub cache_write_per_mtok: Option<f64> = .None,
+    pub cache_write_1h_per_mtok: Option<f64> = .None,
+    pub tiers: Vec<ContextPriceTier> = [],
+}
+
+/// Catalog of model prices, aliases, canonical links, and derived provider profiles.
+@derive(Eq, Show)
+pub struct PriceCatalog {
+    priv entries: Map<str, ModelPrice>,
+    priv aliases: Map<str, str>,
+    priv canonicals: Map<str, str>,
+    priv model_index: Map<str, Vec<str>>,
+    priv profiles: Map<str, ProviderProfile>,
+}
+
+priv struct EffectiveRates {
+    input: f64,
+    output: f64,
+    reasoning: Option<f64>,
+    cache_read: Option<f64>,
+    cache_write: Option<f64>,
+    cache_write_1h: Option<f64>,
+}
+
+priv fn norm_part(s: str) -> str {
+    lower_ascii(s.trim())
+}
+
+priv fn split_first_slash(s: str) -> Option<(str, str)> {
+    let idx_opt: Option<u64> = try s.find("/")
+    let .Some(idx) = idx_opt else { return .None }
+    let left = s[0..idx].trim().clone()
+    let right = if idx + 1u64 < s.len() { s[idx + 1u64..s.len()].trim().clone() } else { "" }
+    if left.is_empty() || right.is_empty() {
+        .None
+    } else {
+        .Some((left, right))
+    }
+}
+
+priv fn index_model_key(mut idx: Map<str, Vec<str>>, mid: str, key: str) {
+    if idx.get_cloned_str(mid) is .Some(existing) {
+        let already = for i in 0..existing.len() {
+            if existing[i] == key { break true }
+        } else { false }
+        if already { return }
+        existing.push(key.clone())
+        idx.insert(mid.clone(), move existing)
+    } else {
+        idx.insert(mid.clone(), [key.clone()])
+    }
+}
+
+priv fn insert_price_entry(mut c: PriceCatalog, provider: str, model: str, price: ModelPrice) {
+    let prov = norm_part(provider)
+    let mid = norm_part(model)
+    if prov.is_empty() || mid.is_empty() {
+        return
+    }
+    let key = "$prov/$mid"
+    c.entries.insert(key.clone(), price.clone())
+    index_model_key(mut c.model_index, mid, key)
+}
+
+/// Construct an empty `PriceCatalog`.
+pub fn PriceCatalog.empty() -> PriceCatalog {
+    PriceCatalog {
+        entries: Map.new(),
+        aliases: Map.new(),
+        canonicals: Map.new(),
+        model_index: Map.new(),
+        profiles: Map.new(),
+    }
+}
+
+/// Construct a `PriceCatalog` from explicit `(provider_id, model_id, price)` tuples.
+pub fn PriceCatalog.from_entries(entries: Vec<(str, str, ModelPrice)>) -> PriceCatalog {
+    let c = PriceCatalog.empty()
+    for i in 0..entries.len() {
+        let (prov, model, price) = entries[i]
+        insert_price_entry(mut c, prov, model, price)
+    }
+    move c
+}
+
+/// Insert or replace a model price entry under `(provider, model)`.
+pub fn PriceCatalog.with_override(
+    move c: PriceCatalog,
+    provider: str,
+    model: str,
+    price: ModelPrice,
+) -> PriceCatalog {
+    insert_price_entry(mut c, provider, model, price)
+    move c
+}
+
+/// Register a lowercased alias pointing from `alias` to `target`.
+pub fn PriceCatalog.with_alias(move c: PriceCatalog, alias: str, target: str) -> PriceCatalog {
+    let a = norm_part(alias)
+    let t = norm_part(target)
+    if !a.is_empty() && !t.is_empty() {
+        c.aliases.insert(a, t)
+    }
+    move c
+}
+
+/// Register or replace a `ProviderProfile`, keyed by its lowercased trimmed `id`.
+pub fn PriceCatalog.with_profile(move c: PriceCatalog, profile: ProviderProfile) -> PriceCatalog {
+    let id = norm_part(profile.id)
+    if !id.is_empty() {
+        c.profiles.insert(id, profile.clone())
+    }
+    move c
+}
+
+/// Look up a `ProviderProfile` by lowercased trimmed provider identifier.
+pub fn PriceCatalog.provider_profile(c: PriceCatalog, provider_id: str) -> Option<ProviderProfile> {
+    let id = norm_part(provider_id)
+    if id.is_empty() {
+        return .None
+    }
+    c.profiles.get_cloned_str(id)
+}
+
+priv fn get_rate(v: std.json.Value, key: str) -> Option<f64> {
+    match aiconnect.json.get_f64(v, key) {
+        .Some(x) => if std.f64.is_finite(x) && x >= 0.0 { .Some(x) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn get_optional_tier_rate(
+    v: std.json.Value,
+    key: str,
+    fallback: Option<f64>,
+) -> Option<(Option<f64>)> {
+    let .Some(child) = v.get_view(key) else { return .Some(fallback) }
+    if child.is_null() {
+        return .Some(fallback)
+    }
+    match get_rate(v, key) {
+        .Some(x) => .Some(.Some(x))
+        .None => .None
+    }
+}
+
+priv fn get_required_tier_rate(v: std.json.Value, key: str, fallback: f64) -> Option<f64> {
+    let .Some(child) = v.get_view(key) else { return .Some(fallback) }
+    if child.is_null() {
+        return .Some(fallback)
+    }
+    get_rate(v, key)
+}
+
+priv fn parse_tier_threshold(item: std.json.Value) -> Option<u64> {
+    if item.get_view("tier") is .Some(tier_obj) {
+        if aiconnect.json.get_str(tier_obj, "type") is .Some(tt) {
+            if norm_part(tt) != "context" {
+                return .None
+            }
+        }
+        if aiconnect.json.get_u64(tier_obj, "size") is .Some(sz) {
+            return .Some(sz)
+        }
+    }
+    if aiconnect.json.get_u64(item, "threshold_tokens") is .Some(sz) {
+        return .Some(sz)
+    }
+    aiconnect.json.get_u64(item, "context_size")
+}
+
+priv fn parse_price_tier(
+    item: std.json.Value,
+    threshold_tokens: u64,
+    base: ModelPrice,
+) -> Option<ContextPriceTier> {
+    if !item.is_object() {
+        return .None
+    }
+    let .Some(input_per_mtok) = get_required_tier_rate(item, "input", base.input_per_mtok) else {
+        return .None
+    }
+    let .Some(output_per_mtok) = get_required_tier_rate(item, "output", base.output_per_mtok) else {
+        return .None
+    }
+    let .Some(reasoning_per_mtok) = get_optional_tier_rate(item, "reasoning", base.reasoning_per_mtok) else {
+        return .None
+    }
+    let .Some(cache_read_per_mtok) = get_optional_tier_rate(item, "cache_read", base.cache_read_per_mtok) else {
+        return .None
+    }
+    let .Some(cache_write_per_mtok) = get_optional_tier_rate(item, "cache_write", base.cache_write_per_mtok) else {
+        return .None
+    }
+    .Some(ContextPriceTier {
+        threshold_tokens,
+        input_per_mtok,
+        output_per_mtok,
+        reasoning_per_mtok,
+        cache_read_per_mtok,
+        cache_write_per_mtok,
+    })
+}
+
+priv fn parse_model_price(cost_v: std.json.Value) -> Option<ModelPrice> {
+    if !cost_v.is_object() {
+        return .None
+    }
+    let .Some(input_per_mtok) = get_rate(cost_v, "input") else { return .None }
+    let .Some(output_per_mtok) = get_rate(cost_v, "output") else { return .None }
+    let base = ModelPrice {
+        input_per_mtok,
+        output_per_mtok,
+        reasoning_per_mtok: get_rate(cost_v, "reasoning"),
+        cache_read_per_mtok: get_rate(cost_v, "cache_read"),
+        cache_write_per_mtok: get_rate(cost_v, "cache_write"),
+        cache_write_1h_per_mtok: get_rate(cost_v, "cache_write_1h"),
+        tiers: [],
+    }
+    let tiers: Vec<ContextPriceTier> = []
+    if cost_v.get_view("tiers") is .Some(tiers_v) {
+        if tiers_v is .List { items } {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                if parse_tier_threshold(item) is .Some(threshold) {
+                    if parse_price_tier(item, threshold, base) is .Some(t) {
+                        tiers.push(t)
+                    }
+                }
+            }
+        }
+    }
+    if tiers.is_empty() {
+        if cost_v.get_view("context_over_200k") is .Some(over_v) {
+            if parse_price_tier(over_v, CONTEXT_OVER_200K_THRESHOLD, base) is .Some(t) {
+                tiers.push(t)
+            }
+        }
+    }
+    .Some(ModelPrice {
+        input_per_mtok: base.input_per_mtok,
+        output_per_mtok: base.output_per_mtok,
+        reasoning_per_mtok: base.reasoning_per_mtok,
+        cache_read_per_mtok: base.cache_read_per_mtok,
+        cache_write_per_mtok: base.cache_write_per_mtok,
+        cache_write_1h_per_mtok: base.cache_write_1h_per_mtok,
+        tiers: move tiers,
+    })
+}
+
+priv fn infer_provider_wire(prov_id: str, npm: str, api: str) -> ProviderKind {
+    let p = norm_part(prov_id)
+    let n = norm_part(npm)
+    let a = norm_part(api)
+    if n.contains("openrouter") || p == "openrouter" { return .OpenRouter }
+    if n.contains("anthropic") { return .Anthropic }
+    if n.contains("google") || n.contains("gemini") { return .Google }
+    if p == "openai" || (n == "@ai-sdk/openai" && a.is_empty()) { return .OpenAI }
+    if n.contains("openai") { return .Compat }
+    if a.contains("openrouter") { return .OpenRouter }
+    if a.contains("anthropic") { return .Anthropic }
+    if a.contains("google") || a.contains("gemini") { return .Google }
+    .Compat
+}
+
+priv fn parse_env_list(pv: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(env_v) = pv.get_view("env") else { return move out }
+    let .List { items } = env_v else { return move out }
+    for i in 0..items.len() {
+        if items.get(i).as_str() is .Some(name) {
+            let trimmed = name.trim()
+            if !trimmed.is_empty() {
+                out.push(trimmed.clone())
+            }
+        }
+    }
+    move out
+}
+
+priv fn parse_provider_profile(prov_id: str, pv: std.json.Value) -> ProviderProfile {
+    let base_url = match aiconnect.json.get_str(pv, "api") {
+        .Some(u) => u.trim().clone()
+        .None => ""
+    }
+    let npm = aiconnect.json.get_str(pv, "npm") ?? ""
+    let api_key_envs = parse_env_list(pv)
+    let requires_api_key = !api_key_envs.is_empty()
+    let wire = infer_provider_wire(prov_id, npm, base_url)
+    ProviderProfile {
+        id: prov_id.clone(),
+        wire,
+        base_url,
+        api_key_envs: move api_key_envs,
+        requires_api_key,
+        auth: .ProviderDefault,
+    }
+}
+
+priv fn ingest_provider_models(mut c: PriceCatalog, prov_id: str, pv: std.json.Value) {
+    let .Some(models_v) = pv.get_view("models") else { return }
+    let .Object { keys, values } = models_v else { return }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        let mid = norm_part(keys.get(i))
+        if mid.is_empty() { continue }
+        let mv = values.get(i)
+        if !mv.is_object() { continue }
+        let key = "$prov_id/$mid"
+        if aiconnect.json.get_str(mv, "canonical_model_id") is .Some(canon_raw) {
+            let canon = norm_part(canon_raw)
+            if !canon.is_empty() {
+                c.canonicals.insert(key.clone(), canon)
+            }
+        }
+        if mv.get_view("cost") is .Some(cost_v) {
+            if parse_model_price(cost_v) is .Some(price) {
+                insert_price_entry(mut c, prov_id, mid, price)
+            }
+        }
+    }
+}
+
+/// Parse a `models.dev`-formatted JSON catalog into a `PriceCatalog`.
+/// Fails with `AiError.InvalidResponse` if the root JSON is malformed or not an object.
+pub fn PriceCatalog.from_models_dev_json(raw: str) -> PriceCatalog fails { AiError } {
+    let err_raw = if raw.len() <= ERROR_RAW_SNIPPET_LIMIT { raw.clone() } else { "" }
+    let root = match try std.json.Value.parse(raw) {
+        .Ok(v) => v
+        .Err(e) => fail AiError.InvalidResponse {
+            message: "invalid models.dev JSON: $e",
+            raw: err_raw,
+        }
+    }
+    let .Object { keys, values } = root else {
+        fail AiError.InvalidResponse {
+            message: "models.dev catalog root must be a JSON object",
+            raw: err_raw,
+        }
+    }
+    let c = PriceCatalog.empty()
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        let prov_id = norm_part(keys.get(i))
+        if prov_id.is_empty() { continue }
+        let pv = values.get(i)
+        if !pv.is_object() { continue }
+        c.profiles.insert(prov_id.clone(), parse_provider_profile(prov_id, pv))
+        ingest_provider_models(mut c, prov_id, pv)
+    }
+    move c
+}
+
+priv fn make_fetch_timeout(timeout_ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: std.num.min<u64>(DEFAULT_CONNECT_CAP_MS, timeout_ms),
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+}
+
+priv fn base_catalog_get_request(
+    url: str,
+    timeout: http.ClientTimeout,
+    max_response_bytes: u64,
+) -> http.ClientRequest {
+    let base = http.ClientRequest.get(url).with_timeout(timeout).with_max_response_bytes(max_response_bytes)
+    match try base.with_header("Accept", "application/json") {
+        .Ok(r1) => match try r1.with_header("User-Agent", "aiconnect.blood") {
+            .Ok(r2) => move r2
+            .Err(_) => http.ClientRequest.get(url).with_timeout(timeout).with_max_response_bytes(max_response_bytes)
+        }
+        .Err(_) => http.ClientRequest.get(url).with_timeout(timeout).with_max_response_bytes(max_response_bytes)
+    }
+}
+
+priv fn build_catalog_get_request(
+    url: str,
+    timeout_ms: u64,
+    max_response_bytes: u64,
+    etag: str,
+) -> http.ClientRequest {
+    let timeout = make_fetch_timeout(timeout_ms)
+    let req = base_catalog_get_request(url, timeout, max_response_bytes)
+    if !etag.is_empty() {
+        if (try req.with_header("If-None-Match", etag)) is .Ok(r) {
+            return move r
+        }
+        return base_catalog_get_request(url, timeout, max_response_bytes)
+    }
+    move req
+}
+
+/// Fetch and parse a `models.dev`-formatted JSON catalog over HTTP.
+pub fn PriceCatalog.fetch_models_dev(
+    url: str = DEFAULT_MODELS_DEV_URL,
+    timeout_ms: u64 = 15_000,
+    max_response_bytes: u64 = DEFAULT_MODELS_DEV_MAX_RESPONSE_BYTES,
+) -> PriceCatalog needs { http.Client } fails { AiError } {
+    let req = build_catalog_get_request(url, timeout_ms, max_response_bytes, "")
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => move r
+        .Err(ce) => fail aiconnect.transport.classify_client_error(ce)
+    }
+    let body = match try resp.text() {
+        .Ok(t) => t
+        .Err(_) => fail AiError.Transport {
+            kind: "utf8",
+            message: "failed to decode models.dev response body as utf-8",
+            retryable: false,
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail aiconnect.transport.classify_http_error(
+            .Compat,
+            resp.status,
+            body,
+            resp.header("retry-after-ms"),
+            resp.header("retry-after"),
+            60_000u64,
+        )
+    }
+    PriceCatalog.from_models_dev_json(body)?
+}
+
+priv fn lookup_alias_step(c: PriceCatalog, prov: str, mid: str) -> Option<str> {
+    if !prov.is_empty() {
+        if c.aliases.get_cloned_str("$prov/$mid") is .Some(t) {
+            return .Some(t)
+        }
+    }
+    c.aliases.get_cloned_str(mid)
+}
+
+priv fn resolve_aliases(c: PriceCatalog, prov: str, mid: str) -> (str, str, bool) {
+    let cur_prov = prov.clone()
+    let cur_mid = mid.clone()
+    let matched_any = false
+    for _ in 0..MAX_ALIAS_HOPS {
+        let .Some(target) = lookup_alias_step(c, cur_prov, cur_mid) else { break }
+        matched_any = true
+        let (next_prov, next_mid) = match split_first_slash(target) {
+            .Some((tp, tm)) => (tp, tm)
+            .None => (cur_prov.clone(), target)
+        }
+        if next_prov == cur_prov && next_mid == cur_mid {
+            break
+        }
+        cur_prov = next_prov
+        cur_mid = next_mid
+    }
+    (cur_prov, cur_mid, matched_any)
+}
+
+priv fn find_unanimous_canonical(c: PriceCatalog, candidates: Vec<str>) -> Option<str> {
+    let matched = ""
+    for i in 0..candidates.len() {
+        if c.canonicals.get_cloned_str(candidates[i]) is .Some(canon) {
+            if c.entries.get_view_str(canon).is_some() {
+                if matched.is_empty() {
+                    matched = canon
+                } else if matched != canon {
+                    return .None
+                }
+            }
+        }
+    }
+    if matched.is_empty() {
+        return .None
+    }
+    for i in 0..candidates.len() {
+        let cand = candidates[i]
+        if cand != matched && c.canonicals.get_view_str(cand).is_none() {
+            return .None
+        }
+    }
+    .Some(matched)
+}
+
+priv fn lookup_compat_model_index(c: PriceCatalog, mid: str) -> Option<ModelPrice> {
+    let .Some(candidates) = c.model_index.get_view_str(mid) else { return .None }
+    if candidates.len() == 1u64 {
+        return c.entries.get_cloned_str(candidates[0])
+    }
+    if candidates.len() > 1u64 {
+        if find_unanimous_canonical(c, candidates) is .Some(canon) {
+            return c.entries.get_cloned_str(canon)
+        }
+    }
+    .None
+}
+
+priv fn lookup_by_canonical(c: PriceCatalog, key: str) -> Option<ModelPrice> {
+    let .Some(canon) = c.canonicals.get_view_str(key) else { return .None }
+    if c.entries.get_cloned_str(canon) is .Some(price) {
+        return .Some(price)
+    }
+    if split_first_slash(canon).is_none() {
+        return lookup_compat_model_index(c, canon)
+    }
+    .None
+}
+
+priv fn lookup_ollama_explicit(c: PriceCatalog, mid: str) -> Option<ModelPrice> {
+    if mid.is_empty() {
+        return .None
+    }
+    let (res_prov, res_mid, aliased) = resolve_aliases(c, "ollama", mid)
+    if !res_prov.is_empty() {
+        if c.entries.get_cloned_str("$res_prov/$res_mid") is .Some(price) {
+            return .Some(price)
+        }
+    }
+    if aliased && !res_prov.is_empty() {
+        return lookup_by_canonical(c, "$res_prov/$res_mid")
+    }
+    .None
+}
+
+/// Look up a `ModelPrice` by provider identifier and model name.
+/// Follows bounded aliases, nested `sub_provider/model` keys, canonical mappings,
+/// and unique or unanimous-canonical cross-provider matches only when `provider_id` is empty or `"compat"`.
+pub fn PriceCatalog.lookup(c: PriceCatalog, provider_id: str, model: str) -> Option<ModelPrice> {
+    let prov = norm_part(provider_id)
+    let mid = norm_part(model)
+    if mid.is_empty() {
+        return .None
+    }
+    let (res_prov, res_mid, _) = resolve_aliases(c, prov, mid)
+    if !res_prov.is_empty() {
+        let exact_key = "$res_prov/$res_mid"
+        if c.entries.get_cloned_str(exact_key) is .Some(price) {
+            return .Some(price)
+        }
+    }
+    let nested_opt = split_first_slash(res_mid)
+    if nested_opt is .Some((sub_prov, sub_id)) {
+        if c.entries.get_cloned_str("$sub_prov/$sub_id") is .Some(price) {
+            return .Some(price)
+        }
+    }
+    if !res_prov.is_empty() {
+        if lookup_by_canonical(c, "$res_prov/$res_mid") is .Some(price) {
+            return .Some(price)
+        }
+    }
+    if nested_opt is .Some((sub_prov, sub_id)) {
+        if lookup_by_canonical(c, "$sub_prov/$sub_id") is .Some(price) {
+            return .Some(price)
+        }
+    }
+    if res_prov == "compat" || res_prov.is_empty() {
+        return lookup_compat_model_index(c, res_mid)
+    }
+    .None
+}
+
+priv fn select_effective_rates(price: ModelPrice, prompt_total: u64) -> EffectiveRates {
+    let rates = EffectiveRates {
+        input: price.input_per_mtok,
+        output: price.output_per_mtok,
+        reasoning: price.reasoning_per_mtok,
+        cache_read: price.cache_read_per_mtok,
+        cache_write: price.cache_write_per_mtok,
+        cache_write_1h: price.cache_write_1h_per_mtok,
+    }
+    let matched = false
+    let best_threshold: u64 = 0u64
+    for i in 0..price.tiers.len() {
+        let tier = price.tiers[i]
+        if prompt_total > tier.threshold_tokens && (!matched || tier.threshold_tokens > best_threshold) {
+            matched = true
+            best_threshold = tier.threshold_tokens
+            rates.input = tier.input_per_mtok
+            rates.output = tier.output_per_mtok
+            rates.reasoning = if tier.reasoning_per_mtok.is_some() { tier.reasoning_per_mtok } else { price.reasoning_per_mtok }
+            rates.cache_read = if tier.cache_read_per_mtok.is_some() { tier.cache_read_per_mtok } else { price.cache_read_per_mtok }
+            rates.cache_write = if tier.cache_write_per_mtok.is_some() { tier.cache_write_per_mtok } else { price.cache_write_per_mtok }
+        }
+    }
+    rates
+}
+
+priv fn tokens_to_nano_usd(tokens: u64, rate_per_mtok: f64) -> f64 {
+    std.u64.to_f64(tokens) * rate_per_mtok * 1_000.0
+}
+
+priv fn finalize_nano_usd(total: f64) -> Option<u64> {
+    if !std.f64.is_finite(total) {
+        return .None
+    }
+    if total <= 0.0 {
+        return .Some(0u64)
+    }
+    if total >= MAX_NANO_USD_F64 {
+        return .Some(std.u64.MAX)
+    }
+    .Some(std.f64.to_u64(std.f64.round(total)))
+}
+
+priv fn compute_anthropic_nano_usd(usage: Usage, r: EffectiveRates) -> f64 {
+    let in_nano = tokens_to_nano_usd(usage.input_tokens, r.input)
+    let cr_nano = tokens_to_nano_usd(usage.cache_read_tokens, r.cache_read ?? r.input)
+    let cw_nano = if usage.cache_write_5m_tokens > 0u64 || usage.cache_write_1h_tokens > 0u64 {
+        let r5 = r.cache_write ?? (r.input * 1.25)
+        let r1 = r.cache_write_1h ?? (r.input * 2.0)
+        let w5 = usage.cache_write_5m_tokens
+        let w1 = usage.cache_write_1h_tokens
+        let leftover = std.u64.saturating_sub(usage.cache_write_tokens, std.u64.saturating_add(w5, w1))
+        tokens_to_nano_usd(w5, r5)
+            + tokens_to_nano_usd(w1, r1)
+            + tokens_to_nano_usd(leftover, r.cache_write ?? r.input)
+    } else {
+        tokens_to_nano_usd(usage.cache_write_tokens, r.cache_write ?? r.input)
+    }
+    let out_nano = tokens_to_nano_usd(usage.output_tokens, r.output)
+    in_nano + cr_nano + cw_nano + out_nano
+}
+
+priv fn compute_google_nano_usd(usage: Usage, r: EffectiveRates) -> f64 {
+    let uncached_in = std.u64.saturating_sub(usage.input_tokens, usage.cache_read_tokens)
+    let in_nano = tokens_to_nano_usd(uncached_in, r.input)
+    let cr_nano = tokens_to_nano_usd(usage.cache_read_tokens, r.cache_read ?? r.input)
+    let out_nano = tokens_to_nano_usd(usage.output_tokens, r.output)
+    let thought_nano = tokens_to_nano_usd(usage.reasoning_tokens, r.reasoning ?? r.output)
+    in_nano + cr_nano + out_nano + thought_nano
+}
+
+priv fn compute_openai_style_nano_usd(usage: Usage, r: EffectiveRates) -> f64 {
+    let uncached_in = std.u64.saturating_sub(usage.input_tokens, usage.cache_read_tokens)
+    let in_nano = tokens_to_nano_usd(uncached_in, r.input)
+    let cr_nano = tokens_to_nano_usd(usage.cache_read_tokens, r.cache_read ?? r.input)
+    let cw_nano = tokens_to_nano_usd(usage.cache_write_tokens, r.cache_write ?? r.input)
+    let out_nano = match r.reasoning {
+        .Some(r_rate) => {
+            if usage.reasoning_tokens > 0u64 {
+                let r_toks = std.num.min<u64>(usage.reasoning_tokens, usage.output_tokens)
+                let non_r_toks = std.u64.saturating_sub(usage.output_tokens, r_toks)
+                tokens_to_nano_usd(non_r_toks, r.output) + tokens_to_nano_usd(r_toks, r_rate)
+            } else {
+                tokens_to_nano_usd(usage.output_tokens, r.output)
+            }
+        }
+        .None => tokens_to_nano_usd(usage.output_tokens, r.output)
+    }
+    in_nano + cr_nano + cw_nano + out_nano
+}
+
+/// Estimate request cost in nano-USD using wire-specific token accounting.
+/// Returns `.None` when no matching price exists (never returns a fabricated zero cost).
+pub fn PriceCatalog.estimate(
+    c: PriceCatalog,
+    wire: ProviderKind,
+    provider_id: str,
+    model: str,
+    usage: Usage,
+) -> Option<Cost> {
+    let eff_prov = if !provider_id.trim().is_empty() {
+        provider_id.trim()
+    } else {
+        ProviderKind.as_str(wire)
+    }
+    let eff_prov_lower = lower_ascii(eff_prov)
+    let price_opt = if wire == .Ollama && (eff_prov_lower == "ollama" || eff_prov_lower.is_empty()) {
+        lookup_ollama_explicit(c, norm_part(model))
+    } else {
+        PriceCatalog.lookup(c, eff_prov, model)
+    }
+    let .Some(price) = price_opt else { return .None }
+    let prompt_total = match wire {
+        .Anthropic => {
+            let cw_total = std.num.max<u64>(
+                usage.cache_write_tokens,
+                std.u64.saturating_add(usage.cache_write_5m_tokens, usage.cache_write_1h_tokens),
+            )
+            std.u64.saturating_add(std.u64.saturating_add(usage.input_tokens, usage.cache_read_tokens), cw_total)
+        }
+        _ => usage.input_tokens
+    }
+    let rates = select_effective_rates(price, prompt_total)
+    let total_nano = match wire {
+        .Anthropic => compute_anthropic_nano_usd(usage, rates)
+        .Google => compute_google_nano_usd(usage, rates)
+        _ => compute_openai_style_nano_usd(usage, rates)
+    }
+    match finalize_nano_usd(total_nano) {
+        .Some(n) => .Some(Cost.estimated(n))
+        .None => .None
+    }
+}
+
+/// Return a decision result's reported cost if present, otherwise estimate from the catalog.
+pub fn PriceCatalog.estimate_decision(
+    c: PriceCatalog,
+    res: DecisionResult,
+    provider_id: str = "",
+) -> Option<Cost> {
+    if res.cost.is_some() {
+        return res.cost.clone()
+    }
+    let wire: ProviderKind = match norm_part(res.protocol) {
+        "gemini-decisions" => .Google
+        "openai-json" | "openai-decisions" => .OpenAI
+        _ => .Compat
+    }
+    PriceCatalog.estimate(c, wire, provider_id, res.model, res.usage)
+}
+
+/// Pricing and provider-metadata lookup service.
+pub shareable service Pricing {
+    fn estimate(wire: ProviderKind, provider_id: str, model: str, usage: Usage) -> Option<Cost>;
+    fn provider_profile(provider_id: str) -> Option<ProviderProfile>;
+}
+
+/// In-memory `Pricing` layer backed by a fixed `PriceCatalog`.
+pub layer Pricing.Static(catalog: PriceCatalog): Pricing {
+    fn estimate(wire: ProviderKind, provider_id: str, model: str, usage: Usage) -> Option<Cost> {
+        PriceCatalog.estimate(catalog, wire, provider_id, model, usage)
+    }
+    fn provider_profile(provider_id: str) -> Option<ProviderProfile> {
+        PriceCatalog.provider_profile(catalog, provider_id)
+    }
+}
+
+/// Configuration for the HTTP-backed `Pricing.ModelsDev` layer.
+@derive(Eq, Show)
+pub struct ModelsDevConfig {
+    pub url: str = DEFAULT_MODELS_DEV_URL,
+    pub ttl_ms: u64 = 86_400_000,
+    pub retry_cooldown_ms: u64 = 60_000,
+    pub timeout_ms: u64 = 15_000,
+    pub max_response_bytes: u64 = DEFAULT_MODELS_DEV_MAX_RESPONSE_BYTES,
+    pub aliases: Vec<(str, str)> = [],
+    pub overrides: Vec<(str, str, ModelPrice)> = [],
+    pub initial_catalog: Option<PriceCatalog> = .None,
+}
+
+priv struct ModelsDevState {
+    catalog: PriceCatalog,
+    etag: str,
+    has_fetched: bool,
+    fetched_at_ms: u64,
+    has_failed: bool,
+    last_failed_at_ms: u64,
+}
+
+priv fn apply_catalog_overlays(
+    move c: PriceCatalog,
+    aliases: Vec<(str, str)>,
+    overrides: Vec<(str, str, ModelPrice)>,
+) -> PriceCatalog {
+    for i in 0..aliases.len() {
+        let (alias, target) = aliases[i]
+        c = PriceCatalog.with_alias(move c, alias, target)
+    }
+    for i in 0..overrides.len() {
+        let (prov, model, price) = overrides[i]
+        c = PriceCatalog.with_override(move c, prov, model, price)
+    }
+    move c
+}
+
+priv fn models_dev_state_new(cfg: ModelsDevConfig) -> std.sync.Shared<std.sync.Mutex<ModelsDevState>> {
+    let base = match cfg.initial_catalog {
+        .Some(cat) => cat.clone()
+        .None => PriceCatalog.empty()
+    }
+    let catalog = apply_catalog_overlays(move base, cfg.aliases, cfg.overrides)
+    std.sync.Shared.new_mutex<ModelsDevState>(ModelsDevState {
+        catalog: move catalog,
+        etag: "",
+        has_fetched: false,
+        fetched_at_ms: 0u64,
+        has_failed: false,
+        last_failed_at_ms: 0u64,
+    })
+}
+
+priv fn models_dev_shutdown(move store: std.sync.Shared<std.sync.Mutex<ModelsDevState>>) {
+    std.sync.Shared.release_mutex<ModelsDevState>(move store)
+}
+
+priv fn clock_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn should_refresh(st: ModelsDevState, cfg: ModelsDevConfig, now_ms: u64) -> bool {
+    if st.has_failed && now_ms >= st.last_failed_at_ms && (now_ms - st.last_failed_at_ms) < cfg.retry_cooldown_ms {
+        return false
+    }
+    if !st.has_fetched {
+        return true
+    }
+    cfg.ttl_ms > 0u64 && now_ms >= st.fetched_at_ms && (now_ms - st.fetched_at_ms) >= cfg.ttl_ms
+}
+
+priv fn record_refresh_failure(
+    store: view std.sync.Shared<std.sync.Mutex<ModelsDevState>>,
+    now_ms: u64,
+) {
+    std.sync.Shared.with_mutex<ModelsDevState, ()>(store, |mut st: ModelsDevState| {
+        st.has_failed = true
+        st.last_failed_at_ms = now_ms
+    })
+}
+
+priv fn record_not_modified(
+    store: view std.sync.Shared<std.sync.Mutex<ModelsDevState>>,
+    now_ms: u64,
+) {
+    std.sync.Shared.with_mutex<ModelsDevState, ()>(store, |mut st: ModelsDevState| {
+        st.has_fetched = true
+        st.has_failed = false
+        st.fetched_at_ms = now_ms
+    })
+}
+
+priv fn record_new_catalog(
+    store: view std.sync.Shared<std.sync.Mutex<ModelsDevState>>,
+    move catalog: PriceCatalog,
+    etag: str,
+    now_ms: u64,
+) {
+    std.sync.Shared.with_mutex<ModelsDevState, ()>(store, |mut st: ModelsDevState| {
+        st.catalog = move catalog
+        st.etag = etag.clone()
+        st.has_fetched = true
+        st.has_failed = false
+        st.fetched_at_ms = now_ms
+    })
+}
+
+priv fn apply_refresh_response(
+    store: view std.sync.Shared<std.sync.Mutex<ModelsDevState>>,
+    cfg: ModelsDevConfig,
+    resp: http.ClientResponse,
+    done_ms: u64,
+) {
+    if resp.status == 304u16 {
+        record_not_modified(store, done_ms)
+        return
+    }
+    if resp.status != 200u16 {
+        record_refresh_failure(store, done_ms)
+        return
+    }
+    let body = match try resp.text() {
+        .Ok(t) => t
+        .Err(_) => {
+            record_refresh_failure(store, done_ms)
+            return
+        }
+    }
+    let parsed = match try PriceCatalog.from_models_dev_json(body) {
+        .Ok(cat) => move cat
+        .Err(_) => {
+            record_refresh_failure(store, done_ms)
+            return
+        }
+    }
+    let overlaid = apply_catalog_overlays(move parsed, cfg.aliases, cfg.overrides)
+    let next_etag = resp.header("etag") ?? ""
+    record_new_catalog(store, move overlaid, next_etag, done_ms)
+}
+
+priv fn maybe_refresh_models_dev(
+    store: view std.sync.Shared<std.sync.Mutex<ModelsDevState>>,
+    cfg: ModelsDevConfig,
+) needs { http.Client, std.sys.Clock } {
+    let check_ms = clock_now_ms()
+    let etag_opt: Option<str> = std.sync.Shared.with_mutex<ModelsDevState, Option<str>>(
+        store,
+        |mut st: ModelsDevState| -> Option<str> {
+            if should_refresh(st, cfg, check_ms) {
+                .Some(st.etag.clone())
+            } else {
+                .None
+            }
+        },
+    )
+    let .Some(etag) = etag_opt else { return }
+    let req = build_catalog_get_request(cfg.url, cfg.timeout_ms, cfg.max_response_bytes, etag)
+    let res = try http.Client.execute(req)
+    let done_ms = clock_now_ms()
+    match res {
+        .Ok(resp) => apply_refresh_response(store, cfg, resp, done_ms)
+        .Err(_) => record_refresh_failure(store, done_ms)
+    }
+}
+
+/// Fail-open `Pricing` layer that caches a `models.dev` catalog with TTL, ETag, and failure cooldown.
+pub layer Pricing.ModelsDev(cfg: ModelsDevConfig): Pricing needs { http.Client, std.sys.Clock } {
+    let store: std.sync.Shared<std.sync.Mutex<ModelsDevState>> = models_dev_state_new(cfg)
+    defer models_dev_shutdown(move store)
+
+    fn estimate(wire: ProviderKind, provider_id: str, model: str, usage: Usage) -> Option<Cost> {
+        maybe_refresh_models_dev(store, cfg)
+        std.sync.Shared.with_mutex<ModelsDevState, Option<Cost>>(
+            store,
+            |mut st: ModelsDevState| -> Option<Cost> {
+                PriceCatalog.estimate(st.catalog, wire, provider_id, model, usage)
+            },
+        )
+    }
+
+    fn provider_profile(provider_id: str) -> Option<ProviderProfile> {
+        maybe_refresh_models_dev(store, cfg)
+        std.sync.Shared.with_mutex<ModelsDevState, Option<ProviderProfile>>(
+            store,
+            |mut st: ModelsDevState| -> Option<ProviderProfile> {
+                PriceCatalog.provider_profile(st.catalog, provider_id)
+            },
+        )
+    }
+}

@@ -253,9 +253,11 @@ pub fn decode_response(
         })
     }
     let model = aiconnect.json.get_str(val, "model") ?? fallback_model.clone()
-    let usage = match val.get_view("usage") {
-        .Some(u) => decode_usage(u)
-        .None => aiconnect.Usage {}
+    let request_id = aiconnect.json.get_str(val, "id") ?? ""
+    let service_tier = aiconnect.json.get_str(val, "service_tier") ?? ""
+    let (usage, cost, _): (aiconnect.Usage, Option<aiconnect.Cost>, str) = match val.get_view("usage") {
+        .Some(u) => decode_usage_with_billing(u)
+        .None => (aiconnect.Usage {}, .None, "")
     }
     let choices_opt = val.get_view("choices")
     let .Some(choices) = choices_opt else {
@@ -271,21 +273,7 @@ pub fn decode_response(
     if first.get_view("message") is .Some(msg) {
         text = aiconnect.json.get_str(msg, "content") ?? ""
         reasoning = extract_reasoning(msg) ?? ""
-        if msg.get_view("tool_calls") is .Some(tcs_val) {
-            let n = tcs_val.len()
-            for i in 0..n {
-                if tcs_val.at_view(i) is .Some(item) {
-                    let id = aiconnect.json.get_str(item, "id") ?? ""
-                    let name = ""
-                    let args = "{}"
-                    if item.get_view("function") is .Some(f) {
-                        name = aiconnect.json.get_str(f, "name") ?? ""
-                        args = aiconnect.json.get_str(f, "arguments") ?? "{}"
-                    }
-                    tool_calls.push(aiconnect.ToolCall { id, name, arguments_json: args })
-                }
-            }
-        }
+        decode_message_tool_calls(msg, mut tool_calls)
     }
     let fr = aiconnect.FinishReason.from_str(finish)
     if fr == .Unknown && !tool_calls.is_empty() {
@@ -298,13 +286,36 @@ pub fn decode_response(
         tool_calls,
         response_messages: [resp_msg],
         usage,
+        cost,
+        request_id,
+        service_tier,
         finish_reason: fr,
         model,
         provider: provider_name.clone(),
+        wire: match try aiconnect.ProviderKind.parse(provider_name) {
+            .Ok(w) => .Some(w)
+            .Err(_) => .None
+        },
         attempts: 1,
         steps: 1,
         raw_body: raw_body.clone(),
     })
+}
+
+priv fn decode_message_tool_calls(msg: std.json.Value, mut tool_calls: Vec<aiconnect.ToolCall>) {
+    let .Some(tcs_val) = msg.get_view("tool_calls") else { return }
+    let n = tcs_val.len()
+    for i in 0..n {
+        let .Some(item) = tcs_val.at_view(i) else { continue }
+        let id = aiconnect.json.get_str(item, "id") ?? ""
+        let name = ""
+        let args = "{}"
+        if item.get_view("function") is .Some(f) {
+            name = aiconnect.json.get_str(f, "name") ?? ""
+            args = aiconnect.json.get_str(f, "arguments") ?? "{}"
+        }
+        tool_calls.push(aiconnect.ToolCall { id, name, arguments_json: args })
+    }
 }
 
 priv fn extract_reasoning(obj: std.json.Value) -> Option<str> {
@@ -317,9 +328,60 @@ priv fn extract_reasoning(obj: std.json.Value) -> Option<str> {
     .None
 }
 
-/// Decode one OpenAI SSE event incrementally, appending normalized events into `out`.
-/// Returns `true` when the terminal `[DONE]` sentinel is received.
-pub fn decode_sse_frame(ev: http.SseEvent, mut out: Vec<aiconnect.StreamEvent>) -> bool {
+priv fn capture_sse_meta(val: std.json.Value, mut meta: aiconnect.SseMeta) {
+    if meta.request_id.is_empty() {
+        if aiconnect.json.get_str(val, "id") is .Some(id) {
+            if !id.is_empty() { meta.request_id = id }
+        }
+    }
+    if aiconnect.json.get_str(val, "service_tier") is .Some(st) {
+        if !st.is_empty() { meta.service_tier = st }
+    }
+}
+
+priv fn decode_sse_tool_calls(delta: std.json.Value, mut out: Vec<aiconnect.StreamEvent>) {
+    let .Some(tcs) = delta.get_view("tool_calls") else { return }
+    let n = tcs.len()
+    for j in 0..n {
+        let .Some(tc) = tcs.at_view(j) else { continue }
+        let idx = aiconnect.json.get_u64(tc, "index") ?? j
+        let id = aiconnect.json.get_str(tc, "id") ?? ""
+        let name = ""
+        let ad = ""
+        if tc.get_view("function") is .Some(f) {
+            name = aiconnect.json.get_str(f, "name") ?? ""
+            ad = aiconnect.json.get_str(f, "arguments") ?? ""
+        }
+        out.push(.ToolCallDelta { index: idx, id, name, arguments_delta: ad })
+    }
+}
+
+priv fn handle_sse_choice(val: std.json.Value, mut out: Vec<aiconnect.StreamEvent>) {
+    let .Some(choices) = val.get_view("choices") else { return }
+    let .Some(c) = choices.at_view(0) else { return }
+    if c.get_view("delta") is .Some(delta) {
+        if extract_reasoning(delta) is .Some(r) {
+            out.push(.ReasoningDelta(r))
+        }
+        if aiconnect.json.get_str(delta, "content") is .Some(t) {
+            if !t.is_empty() { out.push(.TextDelta(t)) }
+        }
+        decode_sse_tool_calls(delta, mut out)
+    }
+    if aiconnect.json.get_str(c, "finish_reason") is .Some(fr) {
+        if !fr.is_empty() {
+            out.push(.Done(aiconnect.FinishReason.from_str(fr)))
+        }
+    }
+}
+
+/// Decode one OpenAI SSE event incrementally, capturing metadata in `meta` and appending events into `out`.
+/// Returns `true` when the terminal `[DONE]` sentinel or an error event is received.
+pub fn decode_sse_frame_with_meta(
+    ev: http.SseEvent,
+    mut meta: aiconnect.SseMeta,
+    mut out: Vec<aiconnect.StreamEvent>,
+) -> bool {
     let data = ev.data.trim()
     if data.is_empty() {
         return false
@@ -334,6 +396,7 @@ pub fn decode_sse_frame(ev: http.SseEvent, mut out: Vec<aiconnect.StreamEvent>) 
             return true
         }
     }
+    capture_sse_meta(val, mut meta)
     if val.get_view("error") is .Some(err_v) {
         let msg = aiconnect.json.get_str(err_v, "message")
             ?? err_v.as_str()
@@ -342,71 +405,61 @@ pub fn decode_sse_frame(ev: http.SseEvent, mut out: Vec<aiconnect.StreamEvent>) 
         return true
     }
     if val.get_view("usage") is .Some(u) {
-        let usage = decode_usage(u)
-        if usage.total_tokens > 0 || usage.input_tokens > 0 || usage.output_tokens > 0 {
+        let (usage, _, bs) = decode_usage_with_billing(u)
+        if !bs.is_empty() { meta.billing_source = bs }
+        let any_tok = usage.total_tokens | usage.input_tokens | usage.output_tokens
+            | usage.cache_read_tokens | usage.cache_write_tokens
+        if any_tok != 0u64 || usage.reported_cost_nano_usd.is_some() {
             out.push(.UsageUpdate(usage))
         }
     }
-    if val.get_view("choices") is .Some(choices) {
-        if choices.at_view(0) is .Some(c) {
-            if c.get_view("delta") is .Some(delta) {
-                if extract_reasoning(delta) is .Some(r) {
-                    out.push(.ReasoningDelta(r))
-                }
-                if aiconnect.json.get_str(delta, "content") is .Some(t) {
-                    if !t.is_empty() { out.push(.TextDelta(t)) }
-                }
-                if delta.get_view("tool_calls") is .Some(tcs) {
-                    let n = tcs.len()
-                    for j in 0..n {
-                        if tcs.at_view(j) is .Some(tc) {
-                            let idx = aiconnect.json.get_u64(tc, "index") ?? j
-                            let id = aiconnect.json.get_str(tc, "id") ?? ""
-                            let name = ""
-                            let ad = ""
-                            if tc.get_view("function") is .Some(f) {
-                                name = aiconnect.json.get_str(f, "name") ?? ""
-                                ad = aiconnect.json.get_str(f, "arguments") ?? ""
-                            }
-                            out.push(.ToolCallDelta { index: idx, id, name, arguments_delta: ad })
-                        }
-                    }
-                }
-            }
-            if aiconnect.json.get_str(c, "finish_reason") is .Some(fr) {
-                if !fr.is_empty() {
-                    out.push(.Done(aiconnect.FinishReason.from_str(fr)))
-                }
-            }
-        }
-    }
+    handle_sse_choice(val, mut out)
     false
 }
 
-priv fn decode_usage(u: std.json.Value) -> aiconnect.Usage {
-    let inp = aiconnect.json.get_u64(u, "prompt_tokens") ?? 0
-    let out = aiconnect.json.get_u64(u, "completion_tokens") ?? 0
+/// Decode one OpenAI SSE event incrementally, appending normalized events into `out`.
+/// Returns `true` when the terminal `[DONE]` sentinel is received.
+pub fn decode_sse_frame(ev: http.SseEvent, mut out: Vec<aiconnect.StreamEvent>) -> bool {
+    let meta = aiconnect.SseMeta {}
+    decode_sse_frame_with_meta(ev, mut meta, mut out)
+}
+
+priv fn decode_usage_with_billing(u: std.json.Value) -> (aiconnect.Usage, Option<aiconnect.Cost>, str) {
+    let inp = aiconnect.json.get_u64(u, "prompt_tokens") ?? 0u64
+    let out = aiconnect.json.get_u64(u, "completion_tokens") ?? 0u64
     let tot = aiconnect.json.get_u64(u, "total_tokens") ?? (inp + out)
-    let cache_read_detail: u64 = match u.get_view("prompt_tokens_details") {
-        .Some(d) => aiconnect.json.get_u64(d, "cached_tokens") ?? 0
-        .None => 0
+    let (cache_read_detail, cache_write_detail): (u64, u64) = match u.get_view("prompt_tokens_details") {
+        .Some(d) => (
+            aiconnect.json.get_u64(d, "cached_tokens") ?? 0u64,
+            aiconnect.json.get_u64(d, "cache_write_tokens") ?? 0u64,
+        )
+        .None => (0u64, 0u64)
     }
     let cache_read = if cache_read_detail > 0u64 {
         cache_read_detail
     } else {
-        aiconnect.json.get_u64(u, "prompt_cache_hit_tokens") ?? 0
+        aiconnect.json.get_u64(u, "prompt_cache_hit_tokens") ?? 0u64
     }
-    let cache_write = aiconnect.json.get_u64(u, "cache_creation_input_tokens") ?? 0
+    let cache_write = if cache_write_detail > 0u64 {
+        cache_write_detail
+    } else {
+        aiconnect.json.get_u64(u, "cache_creation_input_tokens") ?? 0u64
+    }
     let reasoning_toks: u64 = match u.get_view("completion_tokens_details") {
-        .Some(d) => aiconnect.json.get_u64(d, "reasoning_tokens") ?? 0
-        .None => 0
+        .Some(d) => aiconnect.json.get_u64(d, "reasoning_tokens") ?? 0u64
+        .None => 0u64
     }
-    aiconnect.Usage {
+    let (cost_nano, list_nano, billing_source) = aiconnect.json.extract_wire_cost(u)
+    let usage = aiconnect.Usage {
         input_tokens: inp,
         output_tokens: out,
         total_tokens: tot,
         reasoning_tokens: reasoning_toks,
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
+        reported_cost_nano_usd: cost_nano,
+        reported_list_cost_nano_usd: list_nano,
     }
+    let cost = aiconnect.json.build_reported_cost(cost_nano, list_nano, billing_source, .None)
+    (usage, cost, billing_source)
 }

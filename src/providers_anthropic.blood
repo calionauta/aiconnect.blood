@@ -370,10 +370,12 @@ pub fn decode_response(
         })
     }
     let model = aiconnect.json.get_str(val, "model") ?? fallback_model.clone()
+    let request_id = aiconnect.json.get_str(val, "id") ?? ""
+    let service_tier = aiconnect.json.get_str(val, "service_tier") ?? ""
     let stop = aiconnect.json.get_str(val, "stop_reason") ?? ""
-    let usage = match val.get_view("usage") {
-        .Some(u) => decode_usage(u)
-        .None => aiconnect.Usage {}
+    let (usage, cost, _): (aiconnect.Usage, Option<aiconnect.Cost>, str) = match val.get_view("usage") {
+        .Some(u) => decode_usage_with_billing(u)
+        .None => (aiconnect.Usage {}, .None, "")
     }
     let text_buf = std.text.Builder.new()
     let reasoning_buf = std.text.Builder.new()
@@ -384,49 +386,25 @@ pub fn decode_response(
         let n = content.len()
         for i in 0..n {
             if content.at_view(i) is .Some(block) {
-                let btype = aiconnect.json.get_str(block, "type") ?? ""
-                match btype {
-                    "text" => {
-                        if aiconnect.json.get_str(block, "text") is .Some(t) {
-                            text_buf.push_str(t)
-                            assistant_parts.push(.Text(t))
-                        }
-                    }
-                    "thinking" => {
-                        if aiconnect.json.get_str(block, "thinking") is .Some(t) {
-                            let sig = aiconnect.json.get_str(block, "signature") ?? ""
-                            reasoning_buf.push_str(t)
-                            assistant_parts.push(.Reasoning { text: t, signature: sig })
-                        }
-                    }
-                    "tool_use" => {
-                        let id = aiconnect.json.get_str(block, "id") ?? ""
-                        let name = aiconnect.json.get_str(block, "name") ?? ""
-                        let args = match block.get_view("input") {
-                            .Some(inp) => std.json.Value.encode(inp)
-                            .None => "{}"
-                        }
-                        if !forced_schema_tool.is_empty() && name == forced_schema_tool {
-                            extracted_schema = args
-                        } else {
-                            let tc = aiconnect.ToolCall { id, name, arguments_json: args }
-                            tool_calls.push(tc.clone())
-                            assistant_parts.push(.ToolCall(tc))
-                        }
-                    }
-                    _ => ()
+                let schema_arg = decode_content_block(
+                    block,
+                    forced_schema_tool,
+                    mut text_buf,
+                    mut reasoning_buf,
+                    mut tool_calls,
+                    mut assistant_parts,
+                )
+                if !schema_arg.is_empty() {
+                    extracted_schema = schema_arg
                 }
             }
         }
     }
-    let text = if !extracted_schema.is_empty() { extracted_schema } else { text_buf.finish() }
+    let has_schema = !extracted_schema.is_empty()
+    let text = if has_schema { extracted_schema } else { text_buf.finish() }
     let reasoning = reasoning_buf.finish()
-    let fr = if !extracted_schema.is_empty() {
-        aiconnect.FinishReason.Stop
-    } else {
-        aiconnect.FinishReason.from_str(stop)
-    }
-    let resp_msg = if !extracted_schema.is_empty() {
+    let fr = if has_schema { aiconnect.FinishReason.Stop } else { aiconnect.FinishReason.from_str(stop) }
+    let resp_msg = if has_schema {
         aiconnect.build_assistant_message(reasoning, text, tool_calls)
     } else {
         aiconnect.Message { role: .Assistant, parts: move assistant_parts }
@@ -437,23 +415,70 @@ pub fn decode_response(
         tool_calls,
         response_messages: [resp_msg],
         usage,
+        cost,
+        request_id,
+        service_tier,
         finish_reason: fr,
         model,
         provider: "anthropic",
+        wire: .Some(.Anthropic),
         attempts: 1,
         steps: 1,
         raw_body: raw_body.clone(),
     })
 }
 
-/// Decode one Anthropic SSE event incrementally, appending normalized events into `out`.
+priv fn decode_content_block(
+    block: std.json.Value,
+    forced_schema_tool: str,
+    mut text_buf: std.text.Builder,
+    mut reasoning_buf: std.text.Builder,
+    mut tool_calls: Vec<aiconnect.ToolCall>,
+    mut assistant_parts: Vec<aiconnect.ContentPart>,
+) -> str {
+    let btype = aiconnect.json.get_str(block, "type") ?? ""
+    match btype {
+        "text" => {
+            if aiconnect.json.get_str(block, "text") is .Some(t) {
+                text_buf.push_str(t)
+                assistant_parts.push(.Text(t))
+            }
+        }
+        "thinking" => {
+            if aiconnect.json.get_str(block, "thinking") is .Some(t) {
+                let sig = aiconnect.json.get_str(block, "signature") ?? ""
+                reasoning_buf.push_str(t)
+                assistant_parts.push(.Reasoning { text: t, signature: sig })
+            }
+        }
+        "tool_use" => {
+            let id = aiconnect.json.get_str(block, "id") ?? ""
+            let name = aiconnect.json.get_str(block, "name") ?? ""
+            let args = match block.get_view("input") {
+                .Some(inp) => std.json.Value.encode(inp)
+                .None => "{}"
+            }
+            if !forced_schema_tool.is_empty() && name == forced_schema_tool {
+                return args
+            }
+            let tc = aiconnect.ToolCall { id, name, arguments_json: args }
+            tool_calls.push(tc.clone())
+            assistant_parts.push(.ToolCall(tc))
+        }
+        _ => ()
+    }
+    ""
+}
+
+/// Decode one Anthropic SSE event incrementally, capturing metadata in `meta` and appending events into `out`.
 /// When `forced_schema_tool` is non-empty, unwraps its `input_json_delta` chunks into `.TextDelta`
 /// and maps its `tool_use` stop reason to `.Done(.Stop)`.
 /// Returns `true` when `message_stop` or an `error` event ends the stream.
-pub fn decode_sse_frame_with_schema(
+pub fn decode_sse_frame_with_schema_and_meta(
     ev: http.SseEvent,
     forced_schema_tool: str,
     mut forced_tool_idx: i64,
+    mut meta: aiconnect.SseMeta,
     mut out: Vec<aiconnect.StreamEvent>,
 ) -> bool {
     let data = ev.data.trim()
@@ -473,16 +498,10 @@ pub fn decode_sse_frame_with_schema(
         aiconnect.json.get_str(val, "type") ?? ""
     }
     match etype {
-        "message_start" => {
-            if val.get_view("message") is .Some(msg) {
-                if msg.get_view("usage") is .Some(u) {
-                    out.push(.UsageUpdate(decode_usage(u)))
-                }
-            }
-        }
+        "message_start" => handle_message_start(val, mut meta, mut out)
         "content_block_start" => handle_block_start(val, forced_schema_tool, mut forced_tool_idx, mut out)
         "content_block_delta" => handle_block_delta(val, forced_schema_tool, forced_tool_idx, mut out)
-        "message_delta" => handle_message_delta(val, forced_schema_tool, forced_tool_idx, mut out)
+        "message_delta" => handle_message_delta(val, forced_schema_tool, forced_tool_idx, mut meta, mut out)
         "message_stop" => {
             return true
         }
@@ -499,14 +518,52 @@ pub fn decode_sse_frame_with_schema(
     false
 }
 
+/// Decode one Anthropic SSE event incrementally, appending normalized events into `out`.
+/// When `forced_schema_tool` is non-empty, unwraps its `input_json_delta` chunks into `.TextDelta`
+/// and maps its `tool_use` stop reason to `.Done(.Stop)`.
+/// Returns `true` when `message_stop` or an `error` event ends the stream.
+pub fn decode_sse_frame_with_schema(
+    ev: http.SseEvent,
+    forced_schema_tool: str,
+    mut forced_tool_idx: i64,
+    mut out: Vec<aiconnect.StreamEvent>,
+) -> bool {
+    let meta = aiconnect.SseMeta {}
+    decode_sse_frame_with_schema_and_meta(ev, forced_schema_tool, mut forced_tool_idx, mut meta, mut out)
+}
+
+priv fn handle_message_start(
+    val: std.json.Value,
+    mut meta: aiconnect.SseMeta,
+    mut out: Vec<aiconnect.StreamEvent>,
+) {
+    let .Some(msg) = val.get_view("message") else { return }
+    if meta.request_id.is_empty() {
+        if aiconnect.json.get_str(msg, "id") is .Some(id) {
+            if !id.is_empty() { meta.request_id = id }
+        }
+    }
+    if aiconnect.json.get_str(msg, "service_tier") is .Some(st) {
+        if !st.is_empty() { meta.service_tier = st }
+    }
+    if msg.get_view("usage") is .Some(u) {
+        let (usage, _, bs) = decode_usage_with_billing(u)
+        if !bs.is_empty() { meta.billing_source = bs }
+        out.push(.UsageUpdate(usage))
+    }
+}
+
 priv fn handle_message_delta(
     val: std.json.Value,
     forced_schema_tool: str,
     forced_tool_idx: i64,
+    mut meta: aiconnect.SseMeta,
     mut out: Vec<aiconnect.StreamEvent>,
 ) {
     if val.get_view("usage") is .Some(u) {
-        out.push(.UsageUpdate(decode_delta_usage(u)))
+        let (usage, bs) = decode_delta_usage_with_billing(u)
+        if !bs.is_empty() { meta.billing_source = bs }
+        out.push(.UsageUpdate(usage))
     }
     let .Some(d) = val.get_view("delta") else { return }
     let .Some(sr) = aiconnect.json.get_str(d, "stop_reason") else { return }
@@ -587,33 +644,43 @@ priv fn handle_block_delta(
     }
 }
 
-priv fn decode_usage(u: std.json.Value) -> aiconnect.Usage {
-    let inp = aiconnect.json.get_u64(u, "input_tokens") ?? 0
-    let out = aiconnect.json.get_u64(u, "output_tokens") ?? 0
-    let cache_read = aiconnect.json.get_u64(u, "cache_read_input_tokens") ?? 0
-    let cache_write = aiconnect.json.get_u64(u, "cache_creation_input_tokens") ?? 0
-    aiconnect.Usage {
+priv fn decode_usage_with_billing(u: std.json.Value) -> (aiconnect.Usage, Option<aiconnect.Cost>, str) {
+    let inp = aiconnect.json.get_u64(u, "input_tokens") ?? 0u64
+    let out = aiconnect.json.get_u64(u, "output_tokens") ?? 0u64
+    let cache_read = aiconnect.json.get_u64(u, "cache_read_input_tokens") ?? 0u64
+    let cache_write = aiconnect.json.get_u64(u, "cache_creation_input_tokens") ?? 0u64
+    let (w5, w1): (u64, u64) = match u.get_view("cache_creation") {
+        .Some(cc) => (
+            aiconnect.json.get_u64(cc, "ephemeral_5m_input_tokens") ?? 0u64,
+            aiconnect.json.get_u64(cc, "ephemeral_1h_input_tokens") ?? 0u64,
+        )
+        .None => (0u64, 0u64)
+    }
+    if cache_write == 0u64 && (w5 + w1) > 0u64 {
+        cache_write = w5 + w1
+    }
+    let (cost_nano, list_nano, billing_source) = aiconnect.json.extract_wire_cost(u)
+    let usage = aiconnect.Usage {
         input_tokens: inp,
         output_tokens: out,
         total_tokens: inp + out,
-        reasoning_tokens: 0,
+        reasoning_tokens: 0u64,
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
+        cache_write_5m_tokens: w5,
+        cache_write_1h_tokens: w1,
+        reported_cost_nano_usd: cost_nano,
+        reported_list_cost_nano_usd: list_nano,
     }
+    let cost = aiconnect.json.build_reported_cost(cost_nano, list_nano, billing_source, .None)
+    (usage, cost, billing_source)
 }
 
 // Anthropic message_delta omits input_tokens; keep total_tokens at 0 so callers preserve input + output.
-priv fn decode_delta_usage(u: std.json.Value) -> aiconnect.Usage {
-    let usage = decode_usage(u)
+priv fn decode_delta_usage_with_billing(u: std.json.Value) -> (aiconnect.Usage, str) {
+    let (usage, _, billing_source) = decode_usage_with_billing(u)
     if usage.input_tokens == 0u64 {
-        return aiconnect.Usage {
-            input_tokens: 0u64,
-            output_tokens: usage.output_tokens,
-            total_tokens: 0u64,
-            reasoning_tokens: usage.reasoning_tokens,
-            cache_read_tokens: usage.cache_read_tokens,
-            cache_write_tokens: usage.cache_write_tokens,
-        }
+        usage.total_tokens = 0u64
     }
-    usage
+    (usage, billing_source)
 }

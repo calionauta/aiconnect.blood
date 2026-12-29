@@ -12,6 +12,15 @@ pub linear struct StreamHandle {
     priv used_fallback: bool = false,
     priv ttft_ms: u64 = 0,
     priv pending_first: Option<StreamEvent> = .None,
+    priv resolved_wire: ProviderKind = .OpenAI,
+    priv resolved_provider: str = "",
+    priv resolved_pricing_provider: str = "",
+    priv resolved_model: str = "",
+    priv request_id: str = "",
+    priv service_tier: str = "",
+    priv billing_source: str = "",
+    priv header_cost_nano_usd: Option<u64> = .None,
+    priv resolved_cost: Option<Cost> = .None,
 }
 
 /// True when `Ai.Fallback` routed this stream to the configured backup model.
@@ -23,6 +32,80 @@ pub fn StreamHandle.used_fallback(h: StreamHandle) -> bool {
 /// text, reasoning, or tool-call delta (`0` on `Ai.Stub` or when no content delta arrived).
 pub fn StreamHandle.ttft_ms(h: StreamHandle) -> u64 {
     h.ttft_ms
+}
+
+/// Wire protocol family for the endpoint serving this stream.
+pub fn StreamHandle.resolved_wire(h: StreamHandle) -> ProviderKind {
+    h.resolved_wire
+}
+
+/// Effective provider identifier for the endpoint serving this stream.
+pub fn StreamHandle.resolved_provider(h: StreamHandle) -> str {
+    h.resolved_provider.clone()
+}
+
+/// Effective pricing lookup provider identifier for the endpoint serving this stream.
+pub fn StreamHandle.resolved_pricing_provider(h: StreamHandle) -> str {
+    h.resolved_pricing_provider.clone()
+}
+
+/// Effective model identifier for the endpoint serving this stream.
+pub fn StreamHandle.resolved_model(h: StreamHandle) -> str {
+    h.resolved_model.clone()
+}
+
+/// Provider request identifier captured from response headers or SSE metadata.
+pub fn StreamHandle.request_id(h: StreamHandle) -> str {
+    h.request_id.clone()
+}
+
+/// Service tier reported in SSE metadata, when available.
+pub fn StreamHandle.service_tier(h: StreamHandle) -> str {
+    h.service_tier.clone()
+}
+
+/// Reported or estimated cost accumulated for this stream so far.
+pub fn StreamHandle.cost(h: StreamHandle) -> Option<Cost> {
+    h.resolved_cost.clone()
+}
+
+/// Merge an incremental stream `UsageUpdate` into `dst`, preserving `.Some(0u64)` reported costs.
+pub fn merge_usage_value(dst: Usage, u: Usage) -> Usage {
+    let input_tokens = if u.input_tokens > 0u64 { u.input_tokens } else { dst.input_tokens }
+    let output_tokens = if u.output_tokens > 0u64 { u.output_tokens } else { dst.output_tokens }
+    let sum = input_tokens + output_tokens
+    let total_tokens = if u.total_tokens > sum {
+        u.total_tokens
+    } else if dst.total_tokens > sum {
+        dst.total_tokens
+    } else {
+        sum
+    }
+    Usage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+        reasoning_tokens: if u.reasoning_tokens > 0u64 { u.reasoning_tokens } else { dst.reasoning_tokens },
+        cache_read_tokens: if u.cache_read_tokens > 0u64 { u.cache_read_tokens } else { dst.cache_read_tokens },
+        cache_write_tokens: if u.cache_write_tokens > 0u64 { u.cache_write_tokens } else { dst.cache_write_tokens },
+        cache_write_5m_tokens: if u.cache_write_5m_tokens > 0u64 { u.cache_write_5m_tokens } else { dst.cache_write_5m_tokens },
+        cache_write_1h_tokens: if u.cache_write_1h_tokens > 0u64 { u.cache_write_1h_tokens } else { dst.cache_write_1h_tokens },
+        reported_cost_nano_usd: if u.reported_cost_nano_usd.is_some() {
+            u.reported_cost_nano_usd
+        } else {
+            dst.reported_cost_nano_usd
+        },
+        reported_list_cost_nano_usd: if u.reported_list_cost_nano_usd.is_some() {
+            u.reported_list_cost_nano_usd
+        } else {
+            dst.reported_list_cost_nano_usd
+        },
+    }
+}
+
+/// Merge an incremental stream `UsageUpdate` into `dst` in place.
+pub fn merge_usage(mut dst: Usage, u: Usage) {
+    dst = merge_usage_value(dst, u)
 }
 
 /// Composable, pull-based AI generation service.
@@ -61,6 +144,7 @@ priv linear struct LiveSlot {
     first_token_ms: u64,
     sse: http.SseParser,
     framer: std.json.Framer,
+    meta: SseMeta,
     chunk_buf: Vec<u8>,
     chunk_pos: u64,
     pending: Vec<StreamEvent>,
@@ -92,6 +176,7 @@ priv fn new_live_slot(
         first_token_ms: 0u64,
         sse: http.SseParser.new(),
         framer: std.json.Framer.new(),
+        meta: SseMeta {},
         chunk_buf: [],
         chunk_pos: 0u64,
         pending: [],
@@ -380,16 +465,22 @@ priv fn decode_sse_chunk(mut slot: LiveSlot, bytes: [u8]) -> () fails { AiError 
         }
         let .Some(sse_ev) = ev_opt else { break }
         let ended = match slot.provider {
-            .OpenAI | .OpenRouter | .Compat => aiconnect.openai.decode_sse_frame(sse_ev, mut slot.pending)
-            .Anthropic => aiconnect.anthropic.decode_sse_frame_with_schema(
+            .OpenAI | .OpenRouter | .Compat => aiconnect.openai.decode_sse_frame_with_meta(
+                sse_ev,
+                mut slot.meta,
+                mut slot.pending,
+            )
+            .Anthropic => aiconnect.anthropic.decode_sse_frame_with_schema_and_meta(
                 sse_ev,
                 slot.forced_tool,
                 mut slot.forced_tool_idx,
+                mut slot.meta,
                 mut slot.pending,
             )
-            .Google => aiconnect.google.decode_sse_frame_indexed(
+            .Google => aiconnect.google.decode_sse_frame_indexed_with_meta(
                 sse_ev,
                 mut slot.next_tool_idx,
+                mut slot.meta,
                 mut slot.pending,
             )
             .Ollama => false
@@ -775,6 +866,26 @@ priv fn decode_provider_response(
     }
 }
 
+/// Merge HTTP response metadata: header `request_id` wins over body `id`/`responseId`,
+/// while body `cost` (including reported `0`) wins over HTTP cost headers.
+pub fn resolve_response_meta(
+    request_id: str,
+    cost: Option<Cost>,
+    resp_meta: aiconnect.transport.ResponseMeta,
+) -> (str, Option<Cost>) {
+    let out_id = if !resp_meta.request_id.is_empty() {
+        resp_meta.request_id.clone()
+    } else {
+        request_id.clone()
+    }
+    let out_cost = if cost.is_none() && resp_meta.header_cost_nano_usd.is_some() {
+        aiconnect.json.build_reported_cost(.None, .None, "", resp_meta.header_cost_nano_usd)
+    } else {
+        cost.clone()
+    }
+    (out_id, out_cost)
+}
+
 priv fn live_generate_once(
     model: Model,
     req: GenerateRequest,
@@ -784,22 +895,35 @@ priv fn live_generate_once(
     quirks: ModelQuirks,
 ) -> GenerateResponse needs { http.Client, std.sys.Clock } fails { AiError } {
     let (url, body, forced_tool) = encode_provider_request(model, model_id, req, false, quirks)
-    let (raw_body, attempts) = aiconnect.transport.post_json_with_retry_cfg(
+    let retry_policy = aiconnect.transport.RetryPolicy {
+        max_retries: model.max_retries,
+        retry_base_ms: model.retry_base_ms,
+        max_retry_ms: model.max_retry_ms,
+    }
+    let (raw_body, attempts, resp_meta) = match aiconnect.transport.post_json_with_retry_meta(
         url,
         body,
         model.provider,
+        model.auth,
         model.api_key,
         headers,
         timeouts,
-        model.max_retries,
-        model.retry_base_ms,
-        model.max_retry_ms,
-    )?
+        retry_policy,
+    ) {
+        .Ok(res) => res
+        .Err((err, _)) => fail err
+    }
     match decode_provider_response(model.provider, raw_body, model_id, forced_tool) {
         .Ok(resp) => {
             check_reasoning_budget_exhausted(resp)?
             let out = move resp
             out.attempts = attempts
+            out.provider = Model.effective_provider_id(model)
+            out.wire = .Some(model.provider)
+            out.pricing_provider = Model.effective_pricing_provider(model)
+            let (req_id, cost) = resolve_response_meta(out.request_id, out.cost, resp_meta)
+            out.request_id = req_id
+            out.cost = cost
             move out
         }
         .Err(err) => fail err
@@ -817,19 +941,32 @@ priv fn live_open_stream_once(
     opened_ns: u64,
 ) -> StreamHandle needs { http.Client, std.sys.Clock } fails { AiError } {
     let (url, body, forced_tool) = encode_provider_request(model, model_id, req, true, quirks)
-    let (opened, _) = aiconnect.transport.open_stream_with_retry_cfg(
+    let retry_policy = aiconnect.transport.RetryPolicy {
+        max_retries: model.max_retries,
+        retry_base_ms: model.retry_base_ms,
+        max_retry_ms: model.max_retry_ms,
+    }
+    let (opened, _) = aiconnect.transport.open_stream_with_retry_auth(
         url,
         body,
         model.provider,
+        model.auth,
         model.api_key,
         headers,
         timeouts,
-        model.max_retries,
-        model.retry_base_ms,
-        model.max_retry_ms,
+        retry_policy,
     )?
-    let (_, _, bh) = http.OpenedResponse.into_parts(move opened)
-    live_insert_slot(store, model.provider, forced_tool, opened_ns, move bh)
+    let (_, resp_headers, bh) = http.OpenedResponse.into_parts(move opened)
+    let resp_meta = aiconnect.transport.extract_response_meta_from_headers(resp_headers)
+    let h = live_insert_slot(store, model.provider, forced_tool, opened_ns, move bh)
+    h.resolved_wire = model.provider
+    h.resolved_provider = Model.effective_provider_id(model)
+    h.resolved_pricing_provider = Model.effective_pricing_provider(model)
+    h.resolved_model = model_id.clone()
+    h.request_id = resp_meta.request_id.clone()
+    h.header_cost_nano_usd = resp_meta.header_cost_nano_usd
+    h.resolved_cost = aiconnect.json.build_reported_cost(.None, .None, "", resp_meta.header_cost_nano_usd)
+    move h
 }
 
 priv struct PreparedLiveCall {
@@ -943,10 +1080,16 @@ pub layer Ai.Live: Ai needs { http.Client, std.sys.Clock } {
                 }
             }
         }
+        let meta_snap = slot.meta.clone()
         live_checkin_slot(store, handle.slot, move slot)
         if handle.ttft_ms == 0u64 && stamped_ms > 0u64 {
             handle.ttft_ms = stamped_ms
         }
+        let ev_opt: Option<StreamEvent> = match res {
+            .Ok(o) => o
+            .Err(_) => .None
+        }
+        sync_stream_handle_meta(mut handle, meta_snap, ev_opt)
         res?
     }
 
@@ -954,6 +1097,55 @@ pub layer Ai.Live: Ai needs { http.Client, std.sys.Clock } {
         let StreamHandle { is_stub, issuer, slot, gen, .. } = move handle
         if !is_stub {
             live_release_slot(store, slot, gen, issuer)
+        }
+    }
+}
+
+priv fn update_handle_cost_from_usage(mut handle: StreamHandle, u: Usage) {
+    if u.reported_cost_nano_usd.is_some() {
+        let list_nano: Option<u64> = match u.reported_list_cost_nano_usd {
+            .Some(n) => .Some(n)
+            .None => match handle.resolved_cost {
+                .Some(existing) => if existing.source == .Reported { existing.list_nano_usd } else { .None }
+                .None => .None
+            }
+        }
+        handle.resolved_cost = aiconnect.json.build_reported_cost(
+            u.reported_cost_nano_usd,
+            list_nano,
+            handle.billing_source,
+            handle.header_cost_nano_usd,
+        )
+    } else if handle.header_cost_nano_usd.is_some() && handle.resolved_cost.is_none() {
+        handle.resolved_cost = aiconnect.json.build_reported_cost(
+            .None,
+            .None,
+            handle.billing_source,
+            handle.header_cost_nano_usd,
+        )
+    }
+}
+
+priv fn sync_stream_handle_meta(mut handle: StreamHandle, meta: SseMeta, ev_opt: Option<StreamEvent>) {
+    if handle.request_id.is_empty() && !meta.request_id.is_empty() {
+        handle.request_id = meta.request_id.clone()
+    }
+    if !meta.service_tier.is_empty() {
+        handle.service_tier = meta.service_tier.clone()
+    }
+    if !meta.billing_source.is_empty() {
+        handle.billing_source = meta.billing_source.clone()
+    }
+    if ev_opt is .Some(.UsageUpdate(u)) {
+        update_handle_cost_from_usage(mut handle, u)
+    }
+    if !handle.billing_source.is_empty() {
+        if handle.resolved_cost is .Some(existing) {
+            if existing.source == .Reported && existing.billing_source.is_empty() {
+                let updated = existing.clone()
+                updated.billing_source = handle.billing_source.clone()
+                handle.resolved_cost = .Some(updated)
+            }
         }
     }
 }
@@ -1095,15 +1287,19 @@ pub layer Ai.CircuitBreaker(move breaker: CircuitBreaker, backup: Option<Model>)
     }
 
     fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
-        if pop_handle_pending(mut handle) is .Some(ev) {
-            return .Some(ev)
-        }
-        Ai.next_event(mut handle)?
+        next_event_with_pending(mut handle)?
     }
 
     fn close_stream(move handle: StreamHandle) {
         Ai.close_stream(move handle)
     }
+}
+
+priv fn next_event_with_pending(mut handle: StreamHandle) -> Option<StreamEvent> needs { Ai } fails { AiError } {
+    if pop_handle_pending(mut handle) is .Some(ev) {
+        return .Some(ev)
+    }
+    Ai.next_event(mut handle)?
 }
 
 /// Middleware layer that retries eligible failures against `backup`, including pre-first-token stream errors.
@@ -1139,10 +1335,7 @@ pub layer Ai.Fallback(backup: Model): Ai needs { Ai } {
     }
 
     fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
-        if pop_handle_pending(mut handle) is .Some(ev) {
-            return .Some(ev)
-        }
-        Ai.next_event(mut handle)?
+        next_event_with_pending(mut handle)?
     }
 
     fn close_stream(move handle: StreamHandle) {
@@ -1269,6 +1462,58 @@ priv fn chain_exhausted_error(errors: Vec<str>) -> AiError {
     }
 }
 
+priv struct ChainAttempt {
+    target: Model,
+    req: GenerateRequest,
+    key: str,
+    label: str,
+    is_backup: bool,
+}
+
+priv fn chain_prepare_attempt(
+    store: view std.sync.Shared<std.sync.Mutex<FallbackChainState>>,
+    model: Model,
+    req: GenerateRequest,
+    backups: Vec<Model>,
+    idx: u64,
+    mut errors: Vec<str>,
+) -> Option<ChainAttempt> needs { std.sys.Clock } {
+    let is_backup = idx > 0u64
+    let target = if is_backup { backups[idx - 1u64] } else { model }
+    let target_req = if is_backup { adapt_request_for_backup(target, req) } else { req }
+    let model_id = resolve_model_id(target, target_req)
+    let key = model_memo_key(target, model_id)
+    let label = "${Model.effective_provider_id(target)}/$model_id"
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    if !chain_allow(store, key, now_ms) {
+        append_chain_error(mut errors, label, "circuit breaker open")
+        return .None
+    }
+    .Some(ChainAttempt {
+        target: target.clone(),
+        req: target_req.clone(),
+        key,
+        label,
+        is_backup,
+    })
+}
+
+priv fn chain_handle_error(
+    store: view std.sync.Shared<std.sync.Mutex<FallbackChainState>>,
+    key: str,
+    label: str,
+    err: AiError,
+    mut errors: Vec<str>,
+) needs { std.sys.Clock } fails { AiError } {
+    if AiError.is_fallback_eligible(err) {
+        chain_record_failure(store, key, std.sys.Clock.now() / 1_000_000u64)
+        append_chain_error(mut errors, label, AiError.message(err))
+    } else {
+        chain_release_probe(store, key)
+        fail err.clone()
+    }
+}
+
 /// Ordered multi-model failover middleware with independent per-target circuit breakers.
 /// Skips open circuits in 0ms and supports both unary generation and pre-first-token stream failover.
 pub layer Ai.FallbackChain(backups: Vec<Model>, cfg: CircuitBreakerConfig): Ai needs { Ai, std.sys.Clock } {
@@ -1279,35 +1524,19 @@ pub layer Ai.FallbackChain(backups: Vec<Model>, cfg: CircuitBreakerConfig): Ai n
         let errors: Vec<str> = []
         let total = 1u64 + backups.len()
         for idx in 0..total {
-            let is_backup = idx > 0u64
-            let target = if is_backup { backups[idx - 1u64] } else { model }
-            let target_req = if is_backup { adapt_request_for_backup(target, req) } else { req }
-            let model_id = resolve_model_id(target, target_req)
-            let key = model_memo_key(target, model_id)
-            let label = "${ProviderKind.as_str(target.provider)}/$model_id"
-            let now_ms = std.sys.Clock.now() / 1_000_000u64
-            if !chain_allow(chain_store, key, now_ms) {
-                append_chain_error(mut errors, label, "circuit breaker open")
+            let .Some(att) = chain_prepare_attempt(chain_store, model, req, backups, idx, mut errors) else {
                 continue
             }
-            match try Ai.generate(target, target_req) {
+            match try Ai.generate(att.target, att.req) {
                 .Ok(resp) => {
-                    chain_record_success(chain_store, key)
+                    chain_record_success(chain_store, att.key)
                     let out = move resp
-                    if is_backup {
+                    if att.is_backup {
                         out.used_fallback = true
                     }
                     return move out
                 }
-                .Err(err) => {
-                    if AiError.is_fallback_eligible(err) {
-                        chain_record_failure(chain_store, key, std.sys.Clock.now() / 1_000_000u64)
-                        append_chain_error(mut errors, label, AiError.message(err))
-                    } else {
-                        chain_release_probe(chain_store, key)
-                        fail err
-                    }
-                }
+                .Err(err) => chain_handle_error(chain_store, att.key, att.label, err, mut errors)?
             }
         }
         fail chain_exhausted_error(errors)
@@ -1317,41 +1546,22 @@ pub layer Ai.FallbackChain(backups: Vec<Model>, cfg: CircuitBreakerConfig): Ai n
         let errors: Vec<str> = []
         let total = 1u64 + backups.len()
         for idx in 0..total {
-            let is_backup = idx > 0u64
-            let target = if is_backup { backups[idx - 1u64] } else { model }
-            let target_req = if is_backup { adapt_request_for_backup(target, req) } else { req }
-            let model_id = resolve_model_id(target, target_req)
-            let key = model_memo_key(target, model_id)
-            let label = "${ProviderKind.as_str(target.provider)}/$model_id"
-            let now_ms = std.sys.Clock.now() / 1_000_000u64
-            if !chain_allow(chain_store, key, now_ms) {
-                append_chain_error(mut errors, label, "circuit breaker open")
+            let .Some(att) = chain_prepare_attempt(chain_store, model, req, backups, idx, mut errors) else {
                 continue
             }
-            match open_stream_peeked(target, target_req, is_backup) {
+            match open_stream_peeked(att.target, att.req, att.is_backup) {
                 .Ok(h) => {
-                    chain_record_success(chain_store, key)
+                    chain_record_success(chain_store, att.key)
                     return move h
                 }
-                .Err(err) => {
-                    if AiError.is_fallback_eligible(err) {
-                        chain_record_failure(chain_store, key, std.sys.Clock.now() / 1_000_000u64)
-                        append_chain_error(mut errors, label, AiError.message(err))
-                    } else {
-                        chain_release_probe(chain_store, key)
-                        fail err
-                    }
-                }
+                .Err(err) => chain_handle_error(chain_store, att.key, att.label, err, mut errors)?
             }
         }
         fail chain_exhausted_error(errors)
     }
 
     fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
-        if pop_handle_pending(mut handle) is .Some(ev) {
-            return .Some(ev)
-        }
-        Ai.next_event(mut handle)?
+        next_event_with_pending(mut handle)?
     }
 
     fn close_stream(move handle: StreamHandle) {
@@ -1359,84 +1569,274 @@ pub layer Ai.FallbackChain(backups: Vec<Model>, cfg: CircuitBreakerConfig): Ai n
     }
 }
 
-priv struct LogStreamEntry {
+@derive(Eq, Show, Copy)
+priv struct StreamKey {
     issuer: u64,
     slot: u64,
     gen: u64,
-    provider: str,
-    model: str,
-    start_ns: u64,
-    first_token_ns: Option<u64>,
-    usage: Usage,
-    used_fallback: bool,
 }
 
-priv struct LogState {
-    streams: Vec<LogStreamEntry>,
+priv fn stream_key(h: StreamHandle) -> StreamKey {
+    StreamKey { issuer: h.issuer, slot: h.slot, gen: h.gen }
+}
+
+priv fn pick_non_empty(preferred: str, fallback: str) -> str {
+    if !preferred.is_empty() { preferred.clone() } else { fallback.clone() }
 }
 
 priv fn log_elapsed_ms(start_ns: u64, now_ns: u64) -> u64 {
     if now_ns >= start_ns { (now_ns - start_ns) / 1_000_000u64 } else { 0u64 }
 }
 
-priv fn log_record_stream_open(
-    store: view std.sync.Shared<std.sync.Mutex<LogState>>,
-    issuer: u64,
-    slot: u64,
-    gen: u64,
+priv fn resolve_ttft_ms(handle_ttft: u64, start_ns: u64, first_token_ns: Option<u64>) -> u64 {
+    if handle_ttft > 0u64 {
+        handle_ttft
+    } else {
+        match first_token_ns {
+            .Some(ft) => log_elapsed_ms(start_ns, ft)
+            .None => 0u64
+        }
+    }
+}
+
+priv struct StreamMetaSnap {
+    key: StreamKey,
+    used_fallback: bool,
+    ttft_ms: u64,
+    resolved_provider: str,
+    resolved_model: str,
+    request_id: str,
+    service_tier: str,
+    resolved_cost: Option<Cost>,
+}
+
+priv fn snapshot_stream_handle(h: StreamHandle) -> StreamMetaSnap {
+    StreamMetaSnap {
+        key: stream_key(h),
+        used_fallback: h.used_fallback,
+        ttft_ms: h.ttft_ms,
+        resolved_provider: h.resolved_provider.clone(),
+        resolved_model: h.resolved_model.clone(),
+        request_id: h.request_id.clone(),
+        service_tier: h.service_tier.clone(),
+        resolved_cost: h.resolved_cost.clone(),
+    }
+}
+
+priv struct CostStreamEntry {
+    key: StreamKey,
+    wire: ProviderKind,
+    provider: str,
+    model: str,
+    usage: Usage,
+}
+
+priv struct CostState {
+    streams: Vec<CostStreamEntry>,
+}
+
+priv fn cost_record_open(
+    store: view std.sync.Shared<std.sync.Mutex<CostState>>,
+    key: StreamKey,
+    wire: ProviderKind,
+    provider: str,
+    model: str,
+) {
+    std.sync.Shared.with_mutex<CostState, ()>(store, |mut st: CostState| {
+        st.streams.push(CostStreamEntry {
+            key,
+            wire,
+            provider: provider.clone(),
+            model: model.clone(),
+            usage: Usage {},
+        })
+    })
+}
+
+priv fn cost_record_usage(
+    store: view std.sync.Shared<std.sync.Mutex<CostState>>,
+    key: StreamKey,
+    u: Usage,
+) -> Option<(ProviderKind, str, str, Usage)> {
+    std.sync.Shared.with_mutex<CostState, Option<(ProviderKind, str, str, Usage)>>(
+        store,
+        |mut st: CostState| -> Option<(ProviderKind, str, str, Usage)> {
+            for i in 0..st.streams.len() {
+                if st.streams[i].key == key {
+                    st.streams[i].usage = merge_usage_value(st.streams[i].usage, u)
+                    return .Some((
+                        st.streams[i].wire,
+                        st.streams[i].provider.clone(),
+                        st.streams[i].model.clone(),
+                        st.streams[i].usage,
+                    ))
+                }
+            }
+            .None
+        },
+    )
+}
+
+priv fn cost_remove_entry(
+    store: view std.sync.Shared<std.sync.Mutex<CostState>>,
+    key: StreamKey,
+) {
+    std.sync.Shared.with_mutex<CostState, ()>(store, |mut st: CostState| {
+        let kept: Vec<CostStreamEntry> = []
+        for i in 0..st.streams.len() {
+            if st.streams[i].key != key {
+                kept.push(st.streams[i].clone())
+            }
+        }
+        st.streams = move kept
+    })
+}
+
+priv fn cost_state_new() -> std.sync.Shared<std.sync.Mutex<CostState>> {
+    std.sync.Shared.new_mutex<CostState>(CostState { streams: [] })
+}
+
+priv fn cost_state_shutdown(move store: std.sync.Shared<std.sync.Mutex<CostState>>) {
+    std.sync.Shared.release_mutex<CostState>(move store)
+}
+
+/// Middleware layer that fills missing `Cost` values via `Pricing.estimate` without
+/// overwriting any provider-reported cost (including `nano_usd == 0`).
+pub layer Ai.Cost: Ai needs { Ai, Pricing } {
+    let cost_store: std.sync.Shared<std.sync.Mutex<CostState>> = cost_state_new()
+    defer cost_state_shutdown(move cost_store)
+
+    fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
+        let resp = Ai.generate(model, req)?
+        if resp.cost.is_none() && resp.usage.reported_cost_nano_usd.is_none() {
+            let eff_prov = pick_non_empty(resp.provider, Model.effective_provider_id(model))
+            let pricing_prov = if !resp.pricing_provider.is_empty() {
+                resp.pricing_provider.clone()
+            } else if !resp.provider.is_empty() {
+                resp.provider.clone()
+            } else {
+                Model.effective_pricing_provider(model)
+            }
+            let eff_model = pick_non_empty(resp.model, resolve_model_id(model, req))
+            let wire = match resp.wire {
+                .Some(w) => w
+                .None => match try ProviderKind.parse(eff_prov) {
+                    .Ok(w) => w
+                    .Err(_) => model.provider
+                }
+            }
+            let out = move resp
+            out.cost = Pricing.estimate(wire, pricing_prov, eff_model, out.usage)
+            return move out
+        }
+        move resp
+    }
+
+    fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
+        let h = Ai.open_stream(model, req)?
+        let pricing_prov = pick_non_empty(
+            h.resolved_pricing_provider,
+            pick_non_empty(h.resolved_provider, Model.effective_pricing_provider(model)),
+        )
+        let eff_model = pick_non_empty(h.resolved_model, resolve_model_id(model, req))
+        let wire = if !h.resolved_provider.is_empty() { h.resolved_wire } else { model.provider }
+        cost_record_open(cost_store, stream_key(h), wire, pricing_prov, eff_model)
+        move h
+    }
+
+    fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
+        let ev_opt = Ai.next_event(mut handle)?
+        if ev_opt is .Some(.UsageUpdate(u)) {
+            if cost_record_usage(cost_store, stream_key(handle), u) is .Some((wire, prov, mod_id, acc_usage)) {
+                let can_estimate = acc_usage.reported_cost_nano_usd.is_none() && match handle.resolved_cost {
+                    .None => true
+                    .Some(c) => c.source == .Estimated
+                }
+                if can_estimate {
+                    if Pricing.estimate(wire, prov, mod_id, acc_usage) is .Some(est) {
+                        handle.resolved_cost = .Some(est)
+                    }
+                }
+            }
+        }
+        ev_opt
+    }
+
+    fn close_stream(move handle: StreamHandle) {
+        cost_remove_entry(cost_store, stream_key(handle))
+        Ai.close_stream(move handle)
+    }
+}
+
+priv struct StreamTrack {
+    key: StreamKey,
+    provider: str,
+    model: str,
+    start_ns: u64,
+    first_token_ns: Option<u64>,
+    usage: Usage,
+    finish_reason: FinishReason,
+    error: Option<str>,
+    used_fallback: bool,
+}
+
+priv struct StreamTrackState {
+    streams: Vec<StreamTrack>,
+}
+
+priv fn track_state_new() -> std.sync.Shared<std.sync.Mutex<StreamTrackState>> {
+    std.sync.Shared.new_mutex<StreamTrackState>(StreamTrackState { streams: [] })
+}
+
+priv fn track_state_shutdown(move store: std.sync.Shared<std.sync.Mutex<StreamTrackState>>) {
+    std.sync.Shared.release_mutex<StreamTrackState>(move store)
+}
+
+priv fn track_open(
+    store: view std.sync.Shared<std.sync.Mutex<StreamTrackState>>,
+    key: StreamKey,
     provider: str,
     model: str,
     start_ns: u64,
     used_fallback: bool,
 ) {
-    std.sync.Shared.with_mutex<LogState, ()>(store, |mut st: LogState| {
-        st.streams.push(LogStreamEntry {
-            issuer,
-            slot,
-            gen,
+    std.sync.Shared.with_mutex<StreamTrackState, ()>(store, |mut st: StreamTrackState| {
+        st.streams.push(StreamTrack {
+            key,
             provider: provider.clone(),
             model: model.clone(),
             start_ns,
             first_token_ns: .None,
             usage: Usage {},
+            finish_reason: .Unknown,
+            error: .None,
             used_fallback,
         })
     })
 }
 
-priv fn log_record_stream_event(
-    store: view std.sync.Shared<std.sync.Mutex<LogState>>,
-    issuer: u64,
-    slot: u64,
-    gen: u64,
+priv fn track_event(
+    store: view std.sync.Shared<std.sync.Mutex<StreamTrackState>>,
+    key: StreamKey,
     ev: StreamEvent,
     now_ns: u64,
 ) {
-    let is_token = match ev {
-        .TextDelta(_) | .ReasoningDelta(_) | .ToolCallDelta { .. } => true
-        _ => false
-    }
-    let usage_opt: Option<Usage> = match ev {
-        .UsageUpdate(u) => .Some(u)
-        _ => .None
-    }
-    if !is_token && usage_opt.is_none() {
-        return
-    }
-    std.sync.Shared.with_mutex<LogState, ()>(store, |mut st: LogState| {
+    let is_token = is_first_token_event(ev)
+    std.sync.Shared.with_mutex<StreamTrackState, ()>(store, |mut st: StreamTrackState| {
         for i in 0..st.streams.len() {
-            if st.streams[i].issuer == issuer && st.streams[i].slot == slot && st.streams[i].gen == gen {
+            if st.streams[i].key == key {
                 if is_token && st.streams[i].first_token_ns.is_none() {
                     st.streams[i].first_token_ns = .Some(now_ns)
                 }
-                if usage_opt is .Some(u) {
-                    if u.input_tokens > 0 { st.streams[i].usage.input_tokens = u.input_tokens }
-                    if u.output_tokens > 0 { st.streams[i].usage.output_tokens = u.output_tokens }
-                    let sum = st.streams[i].usage.input_tokens + st.streams[i].usage.output_tokens
-                    st.streams[i].usage.total_tokens = if u.total_tokens > sum { u.total_tokens } else { sum }
-                    if u.reasoning_tokens > 0 { st.streams[i].usage.reasoning_tokens = u.reasoning_tokens }
-                    if u.cache_read_tokens > 0 { st.streams[i].usage.cache_read_tokens = u.cache_read_tokens }
-                    if u.cache_write_tokens > 0 { st.streams[i].usage.cache_write_tokens = u.cache_write_tokens }
+                match ev {
+                    .UsageUpdate(u) => st.streams[i].usage = merge_usage_value(st.streams[i].usage, u)
+                    .Done(fr) => {
+                        if st.streams[i].finish_reason == .Unknown && fr != .Unknown {
+                            st.streams[i].finish_reason = fr
+                        }
+                    }
+                    .Error(msg) => st.streams[i].error = .Some(msg.clone())
+                    _ => ()
                 }
                 break
             }
@@ -1444,57 +1844,203 @@ priv fn log_record_stream_event(
     })
 }
 
-priv fn log_take_stream_entry(
-    store: view std.sync.Shared<std.sync.Mutex<LogState>>,
-    issuer: u64,
-    slot: u64,
-    gen: u64,
-) -> Option<LogStreamEntry> {
-    std.sync.Shared.with_mutex<LogState, Option<LogStreamEntry>>(store, |mut st: LogState| -> Option<LogStreamEntry> {
-        let found: Option<u64> = .None
+priv fn track_error(
+    store: view std.sync.Shared<std.sync.Mutex<StreamTrackState>>,
+    key: StreamKey,
+    msg: str,
+) {
+    std.sync.Shared.with_mutex<StreamTrackState, ()>(store, |mut st: StreamTrackState| {
         for i in 0..st.streams.len() {
-            if st.streams[i].issuer == issuer && st.streams[i].slot == slot && st.streams[i].gen == gen {
-                found = .Some(i)
+            if st.streams[i].key == key {
+                st.streams[i].error = .Some(msg.clone())
                 break
             }
         }
-        let .Some(idx) = found else { return .None }
-        let entry = st.streams[idx].clone()
-        let kept: Vec<LogStreamEntry> = []
-        for i in 0..st.streams.len() {
-            if i != idx {
-                kept.push(st.streams[i].clone())
-            }
-        }
-        st.streams = move kept
-        .Some(entry)
     })
 }
 
-priv fn log_state_new() -> std.sync.Shared<std.sync.Mutex<LogState>> {
-    std.sync.Shared.new_mutex<LogState>(LogState { streams: [] })
+priv fn track_take(
+    store: view std.sync.Shared<std.sync.Mutex<StreamTrackState>>,
+    key: StreamKey,
+) -> Option<StreamTrack> {
+    std.sync.Shared.with_mutex<StreamTrackState, Option<StreamTrack>>(
+        store,
+        |mut st: StreamTrackState| -> Option<StreamTrack> {
+            let found: Option<u64> = .None
+            for i in 0..st.streams.len() {
+                if st.streams[i].key == key {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found else { return .None }
+            let entry = st.streams[idx].clone()
+            let kept: Vec<StreamTrack> = []
+            for i in 0..st.streams.len() {
+                if i != idx {
+                    kept.push(st.streams[i].clone())
+                }
+            }
+            st.streams = move kept
+            .Some(entry)
+        },
+    )
 }
 
-priv fn log_state_shutdown(move store: std.sync.Shared<std.sync.Mutex<LogState>>) {
-    std.sync.Shared.release_mutex<LogState>(move store)
+/// Observer service invoked once per completed or failed AI call by `Ai.Observe`.
+pub shareable service AiObserver {
+    fn on_call(record: CallRecord);
 }
 
-/// Structured logging middleware emitting timing, token usage, and failure metadata via `std.Log`.
-pub layer Ai.Log: Ai needs { Ai, std.Log, std.sys.Clock } {
-    let log_store: std.sync.Shared<std.sync.Mutex<LogState>> = log_state_new()
-    defer log_state_shutdown(move log_store)
+/// Structured observability middleware emitting one `CallRecord` per completed or failed call.
+pub layer Ai.Observe: Ai needs { Ai, AiObserver, std.sys.Clock } {
+    let obs_store: std.sync.Shared<std.sync.Mutex<StreamTrackState>> = track_state_new()
+    defer track_state_shutdown(move obs_store)
 
     fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
         let start = std.sys.Clock.now()
-        let prov = ProviderKind.as_str(model.provider)
+        let eff_prov = Model.effective_provider_id(model)
         let model_id = resolve_model_id(model, req)
         match try Ai.generate(model, req) {
             .Ok(resp) => {
-                let now = std.sys.Clock.now()
-                let elapsed_ms = log_elapsed_ms(start, now)
-                let logged_prov = if !resp.provider.is_empty() { resp.provider.clone() } else { prov }
-                let logged_model = if !resp.model.is_empty() { resp.model.clone() } else { model_id }
-                std.Log.info("aiconnect.generate", [
+                let duration_ms = log_elapsed_ms(start, std.sys.Clock.now())
+                AiObserver.on_call(CallRecord {
+                    provider: pick_non_empty(resp.provider, eff_prov),
+                    model: pick_non_empty(resp.model, model_id),
+                    request_id: resp.request_id.clone(),
+                    service_tier: resp.service_tier.clone(),
+                    stream: false,
+                    usage: resp.usage,
+                    cost: resp.cost.clone(),
+                    duration_ms,
+                    ttft_ms: 0u64,
+                    attempts: resp.attempts,
+                    used_fallback: resp.used_fallback,
+                    finish_reason: resp.finish_reason,
+                    error: .None,
+                })
+                move resp
+            }
+            .Err(err) => {
+                let duration_ms = log_elapsed_ms(start, std.sys.Clock.now())
+                AiObserver.on_call(CallRecord {
+                    provider: eff_prov,
+                    model: model_id,
+                    stream: false,
+                    duration_ms,
+                    attempts: 1u64,
+                    error: .Some(AiError.message(err)),
+                })
+                fail err
+            }
+        }
+    }
+
+    fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
+        let start = std.sys.Clock.now()
+        let eff_prov = Model.effective_provider_id(model)
+        let model_id = resolve_model_id(model, req)
+        match try Ai.open_stream(model, req) {
+            .Ok(h) => {
+                let resolved_prov = pick_non_empty(h.resolved_provider, eff_prov)
+                let resolved_mod = pick_non_empty(h.resolved_model, model_id)
+                track_open(obs_store, stream_key(h), resolved_prov, resolved_mod, start, h.used_fallback)
+                move h
+            }
+            .Err(err) => {
+                let duration_ms = log_elapsed_ms(start, std.sys.Clock.now())
+                AiObserver.on_call(CallRecord {
+                    provider: eff_prov,
+                    model: model_id,
+                    stream: true,
+                    duration_ms,
+                    attempts: 1u64,
+                    error: .Some(AiError.message(err)),
+                })
+                fail err
+            }
+        }
+    }
+
+    fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
+        let key = stream_key(handle)
+        match try Ai.next_event(mut handle) {
+            .Ok(ev_opt) => {
+                if ev_opt is .Some(ev) {
+                    track_event(obs_store, key, ev, std.sys.Clock.now())
+                }
+                ev_opt
+            }
+            .Err(err) => {
+                track_error(obs_store, key, AiError.message(err))
+                fail err
+            }
+        }
+    }
+
+    fn close_stream(move handle: StreamHandle) {
+        let snap = snapshot_stream_handle(handle)
+        Ai.close_stream(move handle)
+        if track_take(obs_store, snap.key) is .Some(entry) {
+            let duration_ms = log_elapsed_ms(entry.start_ns, std.sys.Clock.now())
+            let ttft_ms = resolve_ttft_ms(snap.ttft_ms, entry.start_ns, entry.first_token_ns)
+            AiObserver.on_call(CallRecord {
+                provider: pick_non_empty(snap.resolved_provider, entry.provider),
+                model: pick_non_empty(snap.resolved_model, entry.model),
+                request_id: snap.request_id,
+                service_tier: snap.service_tier,
+                stream: true,
+                usage: entry.usage,
+                cost: snap.resolved_cost,
+                duration_ms,
+                ttft_ms,
+                attempts: 1u64,
+                used_fallback: entry.used_fallback || snap.used_fallback,
+                finish_reason: entry.finish_reason,
+                error: entry.error,
+            })
+        }
+    }
+}
+
+priv fn emit_info_with_cost(
+    msg: str,
+    move fields: Vec<std.log.Field>,
+    cost: Option<Cost>,
+    request_id: str,
+) needs { std.Log } {
+    let source_str = match cost {
+        .Some(c) => CostSource.as_str(c.source)
+        .None => ""
+    }
+    if cost is .Some(c) {
+        fields.push(.Uint("cost_nano_usd", c.nano_usd))
+        fields.push(.Str("cost_source", source_str))
+        if c.list_nano_usd is .Some(l) {
+            fields.push(.Uint("list_cost_nano_usd", l))
+        }
+    }
+    if !request_id.is_empty() {
+        fields.push(.Str("request_id", request_id))
+    }
+    std.Log.info(msg, fields.view_of())
+}
+
+/// Structured logging middleware emitting timing, token usage, cost, and failure metadata via `std.Log`.
+pub layer Ai.Log: Ai needs { Ai, std.Log, std.sys.Clock } {
+    let log_store: std.sync.Shared<std.sync.Mutex<StreamTrackState>> = track_state_new()
+    defer track_state_shutdown(move log_store)
+
+    fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
+        let start = std.sys.Clock.now()
+        let prov = Model.effective_provider_id(model)
+        let model_id = resolve_model_id(model, req)
+        match try Ai.generate(model, req) {
+            .Ok(resp) => {
+                let elapsed_ms = log_elapsed_ms(start, std.sys.Clock.now())
+                let logged_prov = pick_non_empty(resp.provider, prov)
+                let logged_model = pick_non_empty(resp.model, model_id)
+                let fields: Vec<std.log.Field> = [
                     .Str("provider", logged_prov),
                     .Str("model", logged_model),
                     .Uint("attempts", resp.attempts),
@@ -1504,12 +2050,12 @@ pub layer Ai.Log: Ai needs { Ai, std.Log, std.sys.Clock } {
                     .Uint("cache_write_tokens", resp.usage.cache_write_tokens),
                     .Uint("duration_ms", elapsed_ms),
                     .Bool("used_fallback", resp.used_fallback),
-                ])
+                ]
+                emit_info_with_cost("aiconnect.generate", move fields, resp.cost, resp.request_id)
                 move resp
             }
             .Err(err) => {
-                let now = std.sys.Clock.now()
-                let elapsed_ms = log_elapsed_ms(start, now)
+                let elapsed_ms = log_elapsed_ms(start, std.sys.Clock.now())
                 std.Log.warn("aiconnect.generate.failed", [
                     .Str("provider", prov),
                     .Str("model", model_id),
@@ -1523,14 +2069,16 @@ pub layer Ai.Log: Ai needs { Ai, std.Log, std.sys.Clock } {
 
     fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
         let start = std.sys.Clock.now()
-        let prov = ProviderKind.as_str(model.provider)
+        let prov = Model.effective_provider_id(model)
         let model_id = resolve_model_id(model, req)
         match try Ai.open_stream(model, req) {
             .Ok(h) => {
-                log_record_stream_open(log_store, h.issuer, h.slot, h.gen, prov, model_id, start, h.used_fallback)
+                let eff_prov = pick_non_empty(h.resolved_provider, prov)
+                let eff_model = pick_non_empty(h.resolved_model, model_id)
+                track_open(log_store, stream_key(h), eff_prov, eff_model, start, h.used_fallback)
                 std.Log.info("aiconnect.stream.open", [
-                    .Str("provider", prov),
-                    .Str("model", model_id),
+                    .Str("provider", eff_prov),
+                    .Str("model", eff_model),
                     .Bool("used_fallback", h.used_fallback),
                 ])
                 move h
@@ -1551,27 +2099,22 @@ pub layer Ai.Log: Ai needs { Ai, std.Log, std.sys.Clock } {
     fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
         let ev_opt = Ai.next_event(mut handle)?
         if ev_opt is .Some(ev) {
-            log_record_stream_event(log_store, handle.issuer, handle.slot, handle.gen, ev, std.sys.Clock.now())
+            track_event(log_store, stream_key(handle), ev, std.sys.Clock.now())
         }
         ev_opt
     }
 
     fn close_stream(move handle: StreamHandle) {
-        let issuer = handle.issuer
-        let slot = handle.slot
-        let gen = handle.gen
-        let used_fb = handle.used_fallback
+        let snap = snapshot_stream_handle(handle)
         Ai.close_stream(move handle)
-        if log_take_stream_entry(log_store, issuer, slot, gen) is .Some(entry) {
-            let now = std.sys.Clock.now()
-            let duration_ms = log_elapsed_ms(entry.start_ns, now)
-            let ttft_ms = match entry.first_token_ns {
-                .Some(ft) => log_elapsed_ms(entry.start_ns, ft)
-                .None => 0u64
-            }
-            std.Log.info("aiconnect.stream.done", [
-                .Str("provider", entry.provider),
-                .Str("model", entry.model),
+        if track_take(log_store, snap.key) is .Some(entry) {
+            let duration_ms = log_elapsed_ms(entry.start_ns, std.sys.Clock.now())
+            let ttft_ms = resolve_ttft_ms(snap.ttft_ms, entry.start_ns, entry.first_token_ns)
+            let logged_prov = pick_non_empty(snap.resolved_provider, entry.provider)
+            let logged_model = pick_non_empty(snap.resolved_model, entry.model)
+            let fields: Vec<std.log.Field> = [
+                .Str("provider", logged_prov),
+                .Str("model", logged_model),
                 .Uint("ttft_ms", ttft_ms),
                 .Uint("duration_ms", duration_ms),
                 .Uint("input_tokens", entry.usage.input_tokens),
@@ -1579,8 +2122,9 @@ pub layer Ai.Log: Ai needs { Ai, std.Log, std.sys.Clock } {
                 .Uint("reasoning_tokens", entry.usage.reasoning_tokens),
                 .Uint("cache_read_tokens", entry.usage.cache_read_tokens),
                 .Uint("cache_write_tokens", entry.usage.cache_write_tokens),
-                .Bool("used_fallback", entry.used_fallback || used_fb),
-            ])
+                .Bool("used_fallback", entry.used_fallback || snap.used_fallback),
+            ]
+            emit_info_with_cost("aiconnect.stream.done", move fields, snap.resolved_cost, snap.request_id)
         }
     }
 }
@@ -1602,27 +2146,55 @@ priv fn stub_next_reply(
     })
 }
 
+priv fn stub_prepare_call(
+    store: view std.sync.Shared<std.sync.Mutex<StubState>>,
+    model: Model,
+    req: GenerateRequest,
+) -> (str, str, StubReply) fails { AiError } {
+    let model_id = resolve_model_id(model, req)
+    let eff_prov = Model.effective_provider_id(model)
+    let reply_opt = stub_next_reply(store, model, req)
+    let .Some(reply) = reply_opt else {
+        fail AiError.InvalidResponse { message: "Ai.Stub has no queued replies left", raw: "" }
+    }
+    (model_id, eff_prov, reply)
+}
+
 /// High-level offline stub layer requiring neither `http.Client` nor `std.sys.Clock`.
 pub layer Ai.Stub(move replies: Vec<StubReply>): Ai, AiStubCtrl {
     let store: std.sync.Shared<std.sync.Mutex<StubState>> = stub_state_new(move replies)
 
     fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
-        let model_id = resolve_model_id(model, req)
-        let reply_opt = stub_next_reply(store, model, req)
-        let .Some(reply) = reply_opt else {
-            fail AiError.InvalidResponse { message: "Ai.Stub has no queued replies left", raw: "" }
-        }
+        let (model_id, eff_prov, reply) = stub_prepare_call(store, model, req)?
         match reply {
             .Text(t) => GenerateResponse {
                 text: t.clone(),
                 response_messages: [Message.assistant(t)],
                 finish_reason: .Stop,
                 model: model_id,
-                provider: ProviderKind.as_str(model.provider),
+                provider: eff_prov,
+                wire: .Some(model.provider),
+                pricing_provider: Model.effective_pricing_provider(model),
                 attempts: 1,
                 steps: 1,
             }
-            .Response(r) => r
+            .Response(r) => {
+                let out = move r
+                if out.wire is .None {
+                    out.wire = if !out.provider.is_empty() {
+                        match try ProviderKind.parse(out.provider) {
+                            .Ok(w) => .Some(w)
+                            .Err(_) => .Some(model.provider)
+                        }
+                    } else {
+                        .Some(model.provider)
+                    }
+                }
+                if out.pricing_provider.is_empty() && (out.provider.is_empty() || out.provider == eff_prov) {
+                    out.pricing_provider = Model.effective_pricing_provider(model)
+                }
+                move out
+            }
             .Stream(evs) => {
                 let text_buf = std.text.Builder.new()
                 let reasoning_buf = std.text.Builder.new()
@@ -1634,7 +2206,7 @@ pub layer Ai.Stub(move replies: Vec<StubReply>): Ai, AiStubCtrl {
                         .TextDelta(d) => text_buf.push_str(d)
                         .ReasoningDelta(r) => reasoning_buf.push_str(r)
                         .ReasoningSignatureDelta(sig) => reasoning_sig_buf.push_str(sig)
-                        .UsageUpdate(u) => usage = u
+                        .UsageUpdate(u) => usage = merge_usage_value(usage, u)
                         .Done(fr) => finish = fr
                         .Error(msg) => fail AiError.StreamProtocol { message: msg.clone() }
                         .ToolCallDelta { .. } => ()
@@ -1643,14 +2215,23 @@ pub layer Ai.Stub(move replies: Vec<StubReply>): Ai, AiStubCtrl {
                 let text = text_buf.finish()
                 let reasoning = reasoning_buf.finish()
                 let reasoning_sig = reasoning_sig_buf.finish()
+                let cost = aiconnect.json.build_reported_cost(
+                    usage.reported_cost_nano_usd,
+                    usage.reported_list_cost_nano_usd,
+                    "",
+                    .None,
+                )
                 GenerateResponse {
                     text: text.clone(),
                     reasoning: reasoning.clone(),
                     response_messages: [build_assistant_message(reasoning, text, [], reasoning_sig)],
                     usage,
+                    cost,
                     finish_reason: finish,
                     model: model_id,
-                    provider: ProviderKind.as_str(model.provider),
+                    provider: eff_prov,
+                    wire: .Some(model.provider),
+                    pricing_provider: Model.effective_pricing_provider(model),
                     attempts: 1,
                     steps: 1,
                 }
@@ -1660,18 +2241,25 @@ pub layer Ai.Stub(move replies: Vec<StubReply>): Ai, AiStubCtrl {
     }
 
     fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
-        let reply_opt = stub_next_reply(store, model, req)
-        let .Some(reply) = reply_opt else {
-            fail AiError.InvalidResponse { message: "Ai.Stub has no queued replies left", raw: "" }
-        }
+        let (model_id, eff_prov, reply) = stub_prepare_call(store, model, req)?
+        let stub_req_id = ""
+        let stub_tier = ""
+        let stub_cost: Option<Cost> = .None
         let events: Vec<StreamEvent> = match reply {
             .Stream(evs) => evs
             .Text(t) => [.TextDelta(t), .Done(.Stop)]
             .Response(r) => {
+                stub_req_id = r.request_id.clone()
+                stub_tier = r.service_tier.clone()
+                stub_cost = r.cost.clone()
                 let out: Vec<StreamEvent> = []
                 if !r.reasoning.is_empty() { out.push(.ReasoningDelta(r.reasoning)) }
                 if !r.text.is_empty() { out.push(.TextDelta(r.text)) }
-                if r.usage.total_tokens > 0 || r.usage.input_tokens > 0 || r.usage.output_tokens > 0 {
+                if r.usage.total_tokens > 0
+                    || r.usage.input_tokens > 0
+                    || r.usage.output_tokens > 0
+                    || r.usage.reported_cost_nano_usd.is_some()
+                {
                     out.push(.UsageUpdate(r.usage))
                 }
                 out.push(.Done(r.finish_reason))
@@ -1684,7 +2272,19 @@ pub layer Ai.Stub(move replies: Vec<StubReply>): Ai, AiStubCtrl {
             st.streams.push((events.clone(), 0u64))
             (st.issuer, s)
         })
-        StreamHandle { is_stub: true, issuer, slot, gen: 1u64 }
+        StreamHandle {
+            is_stub: true,
+            issuer,
+            slot,
+            gen: 1u64,
+            resolved_wire: model.provider,
+            resolved_provider: eff_prov,
+            resolved_pricing_provider: Model.effective_pricing_provider(model),
+            resolved_model: model_id,
+            request_id: stub_req_id,
+            service_tier: stub_tier,
+            resolved_cost: stub_cost,
+        }
     }
 
     fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
@@ -1710,7 +2310,11 @@ pub layer Ai.Stub(move replies: Vec<StubReply>): Ai, AiStubCtrl {
                 }
             },
         )
-        res?
+        let ev_opt = res?
+        if ev_opt is .Some(.UsageUpdate(u)) {
+            update_handle_cost_from_usage(mut handle, u)
+        }
+        ev_opt
     }
 
     fn close_stream(move handle: StreamHandle) {
@@ -1756,3 +2360,4 @@ pub layer Ai.Stub(move replies: Vec<StubReply>): Ai, AiStubCtrl {
         })
     }
 }
+

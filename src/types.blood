@@ -191,10 +191,78 @@ pub fn ModelCapabilities.for_model(provider: ProviderKind, model: str) -> ModelC
     }
 }
 
+/// Authentication header scheme used when building provider HTTP requests.
+@derive(Eq, Show, Copy)
+pub enum AuthScheme {
+    ProviderDefault,
+    Bearer,
+    XApiKey,
+    XGoogApiKey,
+    None,
+}
+
+/// Reusable provider endpoint and authentication profile for custom or gateway endpoints.
+@derive(Eq, Show)
+pub struct ProviderProfile {
+    pub id: str,
+    pub wire: ProviderKind,
+    pub base_url: str = "",
+    pub api_key_envs: Vec<str> = [],
+    pub base_url_envs: Vec<str> = [],
+    pub requires_api_key: bool = true,
+    pub auth: AuthScheme = .ProviderDefault,
+    pub default_headers: Vec<(str, str)> = [],
+    pub pricing_provider: str = "",
+}
+
+/// Return the pricing lookup provider identifier (`pricing_provider` if non-blank, else `id`).
+pub fn ProviderProfile.effective_pricing_provider(p: ProviderProfile) -> str {
+    let pp = p.pricing_provider.trim()
+    if !pp.is_empty() { pp.clone() } else { p.id.trim().clone() }
+}
+
+pub fn ProviderProfile.with_base_url(move p: ProviderProfile, base_url: str) -> ProviderProfile {
+    p.base_url = base_url.trim().clone()
+    move p
+}
+
+pub fn ProviderProfile.with_auth(move p: ProviderProfile, auth: AuthScheme) -> ProviderProfile {
+    p.auth = auth
+    move p
+}
+
+pub fn ProviderProfile.with_header(move p: ProviderProfile, key: str, value: str) -> ProviderProfile {
+    p.default_headers.push((key.clone(), value.clone()))
+    move p
+}
+
+pub fn ProviderProfile.with_pricing_provider(move p: ProviderProfile, pricing_provider: str) -> ProviderProfile {
+    p.pricing_provider = pricing_provider.trim().clone()
+    move p
+}
+
+pub fn ProviderProfile.with_api_key_envs(move p: ProviderProfile, move envs: Vec<str>) -> ProviderProfile {
+    p.api_key_envs = move envs
+    move p
+}
+
+pub fn ProviderProfile.with_base_url_envs(move p: ProviderProfile, move envs: Vec<str>) -> ProviderProfile {
+    p.base_url_envs = move envs
+    move p
+}
+
+pub fn ProviderProfile.with_requires_api_key(move p: ProviderProfile, required: bool) -> ProviderProfile {
+    p.requires_api_key = required
+    move p
+}
+
 /// Configured provider + model target.
 @derive(Eq, Show)
 pub struct Model {
     pub provider: ProviderKind,
+    pub provider_id: str = "",
+    pub pricing_provider: str = "",
+    pub auth: AuthScheme = .ProviderDefault,
     pub model: str,
     pub base_url: str = "",
     pub api_key: str = "",
@@ -225,6 +293,21 @@ pub fn Model.new(provider: ProviderKind, model: str) -> ModelBuilder {
             capabilities: ModelCapabilities.for_model(provider, trimmed),
         },
     }
+}
+
+pub fn ModelBuilder.with_provider_id(move b: ModelBuilder, provider_id: str) -> ModelBuilder {
+    b.inner.provider_id = provider_id.trim().clone()
+    move b
+}
+
+pub fn ModelBuilder.with_pricing_provider(move b: ModelBuilder, pricing_provider: str) -> ModelBuilder {
+    b.inner.pricing_provider = pricing_provider.trim().clone()
+    move b
+}
+
+pub fn ModelBuilder.with_auth(move b: ModelBuilder, auth: AuthScheme) -> ModelBuilder {
+    b.inner.auth = auth
+    move b
 }
 
 pub fn ModelBuilder.with_api_key(move b: ModelBuilder, api_key: str) -> ModelBuilder {
@@ -298,6 +381,61 @@ priv fn first_env_var(names: Vec<str>) -> Option<str> needs { std.sys.Env } {
     .None
 }
 
+priv fn build_profile_model(
+    profile: ProviderProfile,
+    model: str,
+    api_key: str,
+    base_url: str,
+) -> Model fails { AiError } {
+    let trimmed_model = model.trim().clone()
+    if trimmed_model.is_empty() {
+        fail AiError.MissingConfig { message: "model is required" }
+    }
+    let pid = profile.id.trim().clone()
+    let effective_id = if !pid.is_empty() { pid.clone() } else { ProviderKind.as_str(profile.wire) }
+    let trimmed_key = api_key.trim().clone()
+    if profile.requires_api_key && profile.auth != .None && trimmed_key.is_empty() {
+        fail AiError.MissingConfig { message: "api_key is required for provider '$effective_id'" }
+    }
+    let m = Model {
+        provider: profile.wire,
+        provider_id: pid,
+        pricing_provider: profile.pricing_provider.trim().clone(),
+        auth: profile.auth,
+        model: trimmed_model.clone(),
+        base_url: base_url.trim().clone(),
+        api_key: trimmed_key,
+        default_headers: profile.default_headers.clone(),
+        capabilities: ModelCapabilities.for_model(profile.wire, trimmed_model),
+    }
+    validate_model(m)?
+    move m
+}
+
+/// Resolve a `Model` from a reusable `ProviderProfile` and environment variables.
+pub fn Model.from_profile(profile: ProviderProfile, model: str) -> Model needs { std.sys.Env } fails { AiError } {
+    let key = first_env_var(profile.api_key_envs) ?? ""
+    let env_base = first_env_var(profile.base_url_envs) ?? ""
+    let base_url = if !env_base.is_empty() {
+        env_base
+    } else if !profile.base_url.trim().is_empty() {
+        profile.base_url.trim().clone()
+    } else {
+        ProviderKind.default_base_url(profile.wire)
+    }
+    build_profile_model(profile, model, key, base_url)?
+}
+
+/// Construct a validated `Model` from a `ProviderProfile` and explicit API key without touching `std.sys.Env`.
+pub fn Model.from_profile_with_key(profile: ProviderProfile, model: str, api_key: str) -> Model fails { AiError } {
+    let base_url = if !profile.base_url.trim().is_empty() {
+        profile.base_url.trim().clone()
+    } else {
+        ProviderKind.default_base_url(profile.wire)
+    }
+    build_profile_model(profile, model, api_key, base_url)?
+}
+
 priv fn model_from_env_provider(provider: ProviderKind, model: str) -> Model needs { std.sys.Env } fails { AiError } {
     let trimmed_model = model.trim().clone()
     if trimmed_model.is_empty() {
@@ -358,6 +496,21 @@ pub fn Model.compat(model: str) -> Model needs { std.sys.Env } fails { AiError }
     model_from_env_provider(.Compat, model)?
 }
 
+pub fn Model.with_provider_id(move m: Model, provider_id: str) -> Model {
+    m.provider_id = provider_id.trim().clone()
+    move m
+}
+
+pub fn Model.with_pricing_provider(move m: Model, pricing_provider: str) -> Model {
+    m.pricing_provider = pricing_provider.trim().clone()
+    move m
+}
+
+pub fn Model.with_auth(move m: Model, auth: AuthScheme) -> Model {
+    m.auth = auth
+    move m
+}
+
 pub fn Model.with_api_key(move m: Model, api_key: str) -> Model {
     m.api_key = api_key.trim().clone()
     move m
@@ -411,6 +564,17 @@ pub fn Model.with_header(move m: Model, key: str, value: str) -> Model {
 pub fn Model.with_capabilities(move m: Model, caps: ModelCapabilities) -> Model {
     m.capabilities = caps
     move m
+}
+
+pub fn Model.effective_provider_id(m: Model) -> str {
+    let pid = m.provider_id.trim()
+    if !pid.is_empty() { pid.clone() } else { ProviderKind.as_str(m.provider) }
+}
+
+/// Return the pricing lookup provider identifier (`pricing_provider` if non-blank, else `effective_provider_id`).
+pub fn Model.effective_pricing_provider(m: Model) -> str {
+    let pp = m.pricing_provider.trim()
+    if !pp.is_empty() { pp.clone() } else { Model.effective_provider_id(m) }
 }
 
 pub fn Model.effective_base_url(m: Model) -> str {
@@ -781,6 +945,133 @@ pub fn GenerateRequest.with_model_override(move r: GenerateRequest, model: str) 
     move r
 }
 
+/// Provenance of a recorded request cost.
+@derive(Eq, Show, Copy)
+pub enum CostSource {
+    Reported,
+    Estimated,
+    Partial,
+}
+
+pub fn CostSource.as_str(s: CostSource) -> str {
+    match s {
+        .Reported => "reported"
+        .Estimated => "estimated"
+        .Partial => "partial"
+    }
+}
+
+/// Number of nano-USD (1e-9 USD) in one USD.
+pub const NANO_USD_PER_USD: u64 = 1_000_000_000u64
+
+/// Convert a non-negative finite USD amount to integer nano-USD, rounding to the nearest unit.
+/// Returns `.None` for NaN, infinite, negative, or amounts above `18_000_000_000.0` USD.
+pub fn usd_to_nano_usd(usd: f64) -> Option<u64> {
+    if !std.f64.is_finite(usd) || usd < 0.0 || usd > 18_000_000_000.0 {
+        return .None
+    }
+    if usd == 0.0 {
+        return .Some(0u64)
+    }
+    .Some(std.f64.to_u64(std.f64.round(usd * 1_000_000_000.0)))
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn add_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.None, .None) => .None
+        _ => .Some(sat_add_u64(a ?? 0u64, b ?? 0u64))
+    }
+}
+
+priv fn merge_billing_source(a: str, b: str) -> str {
+    if a.is_empty() {
+        b.clone()
+    } else if b.is_empty() || a == b {
+        a.clone()
+    } else {
+        "mixed"
+    }
+}
+
+/// Monetary cost of a request or accumulated multi-step call, stored in integer nano-USD.
+@derive(Eq, Show)
+pub struct Cost {
+    pub nano_usd: u64 = 0,
+    pub list_nano_usd: Option<u64> = .None,
+    pub source: CostSource = .Estimated,
+    pub billing_source: str = "",
+}
+
+pub fn Cost.usd(c: Cost) -> f64 {
+    std.u64.to_f64(c.nano_usd) / 1_000_000_000.0
+}
+
+pub fn Cost.micro_usd(c: Cost) -> u64 {
+    c.nano_usd / 1_000u64
+}
+
+pub fn Cost.list_usd(c: Cost) -> Option<f64> {
+    match c.list_nano_usd {
+        .Some(n) => .Some(std.u64.to_f64(n) / 1_000_000_000.0)
+        .None => .None
+    }
+}
+
+pub fn Cost.reported(nano_usd: u64, list_nano_usd: Option<u64> = .None, billing_source: str = "") -> Cost {
+    Cost {
+        nano_usd,
+        list_nano_usd,
+        source: .Reported,
+        billing_source: billing_source.clone(),
+    }
+}
+
+pub fn Cost.estimated(nano_usd: u64) -> Cost {
+    Cost {
+        nano_usd,
+        list_nano_usd: .None,
+        source: .Estimated,
+        billing_source: "",
+    }
+}
+
+/// Merge two optional costs across multi-step calls, degrading to `.Partial` when only one step has a cost.
+pub fn Cost.merge(a: Option<Cost>, b: Option<Cost>) -> Option<Cost> {
+    match (a, b) {
+        (.None, .None) => .None
+        (.Some(x), .None) | (.None, .Some(x)) => .Some(Cost {
+            nano_usd: x.nano_usd,
+            list_nano_usd: x.list_nano_usd,
+            source: .Partial,
+            billing_source: x.billing_source.clone(),
+        })
+        (.Some(x), .Some(y)) => {
+            let list_nano_usd: Option<u64> = if x.list_nano_usd.is_some() || y.list_nano_usd.is_some() {
+                .Some(sat_add_u64(x.list_nano_usd ?? x.nano_usd, y.list_nano_usd ?? y.nano_usd))
+            } else {
+                .None
+            }
+            let source: CostSource = if x.source == .Reported && y.source == .Reported {
+                .Reported
+            } else if x.source == .Partial || y.source == .Partial {
+                .Partial
+            } else {
+                .Estimated
+            }
+            .Some(Cost {
+                nano_usd: sat_add_u64(x.nano_usd, y.nano_usd),
+                list_nano_usd,
+                source,
+                billing_source: merge_billing_source(x.billing_source, y.billing_source),
+            })
+        }
+    }
+}
+
 /// Token usage reported by a provider.
 @derive(Eq, Show, Copy)
 pub struct Usage {
@@ -790,8 +1081,14 @@ pub struct Usage {
     pub reasoning_tokens: u64 = 0,
     pub cache_read_tokens: u64 = 0,
     pub cache_write_tokens: u64 = 0,
+    pub cache_write_5m_tokens: u64 = 0,
+    pub cache_write_1h_tokens: u64 = 0,
+    pub reported_cost_nano_usd: Option<u64> = .None,
+    pub reported_list_cost_nano_usd: Option<u64> = .None,
 }
 
+/// Sum token counts and optional reported nano-USD amounts across steps.
+/// Use `Cost.merge` (surfaced on `GenerateResponse.cost`) to track `.Partial` vs `.Reported` provenance.
 pub fn Usage.add(a: Usage, b: Usage) -> Usage {
     Usage {
         input_tokens: a.input_tokens + b.input_tokens,
@@ -800,6 +1097,10 @@ pub fn Usage.add(a: Usage, b: Usage) -> Usage {
         reasoning_tokens: a.reasoning_tokens + b.reasoning_tokens,
         cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens,
         cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens,
+        cache_write_5m_tokens: a.cache_write_5m_tokens + b.cache_write_5m_tokens,
+        cache_write_1h_tokens: a.cache_write_1h_tokens + b.cache_write_1h_tokens,
+        reported_cost_nano_usd: add_opt_u64(a.reported_cost_nano_usd, b.reported_cost_nano_usd),
+        reported_list_cost_nano_usd: add_opt_u64(a.reported_list_cost_nano_usd, b.reported_list_cost_nano_usd),
     }
 }
 
@@ -834,9 +1135,14 @@ pub struct GenerateResponse {
     pub response_messages: Vec<Message> = [],
     pub paused_reason: str = "",
     pub usage: Usage = Usage {},
+    pub cost: Option<Cost> = .None,
+    pub request_id: str = "",
+    pub service_tier: str = "",
     pub finish_reason: FinishReason = .Unknown,
     pub model: str = "",
     pub provider: str = "",
+    pub wire: Option<ProviderKind> = .None,
+    pub pricing_provider: str = "",
     pub used_fallback: bool = false,
     pub attempts: u64 = 1,
     pub steps: u64 = 1,
@@ -862,6 +1168,32 @@ pub fn build_assistant_message(
         parts.push(.ToolCall(tool_calls[i].clone()))
     }
     Message { role: .Assistant, parts }
+}
+
+/// Wire metadata captured alongside streamed SSE events without altering `StreamEvent`.
+@derive(Eq, Show)
+pub struct SseMeta {
+    pub request_id: str = "",
+    pub service_tier: str = "",
+    pub billing_source: str = "",
+}
+
+/// Structured observability record emitted for each completed or failed AI call.
+@derive(Eq, Show)
+pub struct CallRecord {
+    pub provider: str = "",
+    pub model: str = "",
+    pub request_id: str = "",
+    pub service_tier: str = "",
+    pub stream: bool = false,
+    pub usage: Usage = Usage {},
+    pub cost: Option<Cost> = .None,
+    pub duration_ms: u64 = 0,
+    pub ttft_ms: u64 = 0,
+    pub attempts: u64 = 1,
+    pub used_fallback: bool = false,
+    pub finish_reason: FinishReason = .Unknown,
+    pub error: Option<str> = .None,
 }
 
 /// Streaming event emitted during `stream_text` / `Ai.next_event`.
@@ -1002,6 +1334,9 @@ pub struct DecisionConfig {
 @derive(Eq, Show)
 pub struct DecisionResult {
     pub probabilities: Map<str, f64> = Map.new(),
+    pub usage: Usage = Usage {},
+    pub cost: Option<Cost> = .None,
+    pub request_id: str = "",
     pub model: str = "",
     pub protocol: str = "",
     pub used_fallback: bool = false,

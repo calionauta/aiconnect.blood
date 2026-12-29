@@ -24,6 +24,7 @@
   - [5. Typed Tools, Auto Loop & Human-in-the-Loop Pause](#5-typed-tools-auto-loop--human-in-the-loop-pause)
   - [6. Composable Middleware (`Ai.Fallback`, `Ai.Log`)](#6-composable-middleware-aifallback-ailog)
   - [7. Semantic Decision Triage (`decide`)](#7-semantic-decision-triage-decide)
+  - [8. Cost Observability, Pricing & Provider Profiles](#8-cost-observability-pricing--provider-profiles)
 - [Error Handling & Pre-Flight Validation](#error-handling--pre-flight-validation)
 - [Offline Testing](#offline-testing)
 - [Migrating from v0.1 to v0.2](#migrating-from-v01-to-v02)
@@ -44,6 +45,7 @@ Everything needed to run multi-provider LLM features in production Blood applica
 | Auto tool loop (`run_tools`) with `ToolOutcome.Pause` interrupts & orphan repair | Image/video/voice synthesis or embedded MCP clients |
 | Composable Blood `shareable service Ai` (`Live`, `CircuitBreaker`, `Fallback`, `FallbackChain`, `Log`, `Stub`) | Partial JSON object streaming or 10 separate lifecycle hook arrays |
 | Multi-protocol semantic triage (`decide`) with bounded backoff & fallback | External runtime dependencies beyond Blood's `pkg/http` |
+| Custom `ProviderProfile` / `AuthScheme`, passive wire cost extraction, opt-in `Pricing` (`Pricing.Static`, `Pricing.ModelsDev`), `Ai.Cost`, and `AiObserver`/`Ai.Observe` | Hardcoded price tables, billing databases, period aggregation, or subscription quota trackers |
 
 ---
 
@@ -107,6 +109,15 @@ Quick reference for humans and coding agents:
 | `HttpTransport(config)` / `HttpTransportConfig.default / local_gateway / passthrough` | Blood 0.0.25-compat `http.Client` layer: zero-`fork` `http.HttpStream` for cleartext `http://`, inner `http.Client` delegation for `https://` or `passthrough()` | `{ http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }` | `{ http.ClientError }` |
 | `openai.encode_request_with_options(model, caps, req, opts)` | OpenAI encoder accepting `EncodeOptions { stream, omit_stream_options }` | — | — |
 | `normalize_tool_messages(msgs)` | Orphan tool-call repair & turn merging | — | — |
+| `ProviderProfile` / `AuthScheme` | Reusable gateway profile (`id`, `wire`, `base_url`, `api_key_envs`, `base_url_envs`, `requires_api_key`, `auth`, `default_headers`, `pricing_provider`, `effective_pricing_provider`, fluent `with_*` builders) & auth header scheme (`ProviderDefault`, `Bearer`, `XApiKey`, `XGoogApiKey`, `None`) | — | — |
+| `Model.from_profile(profile, id)` / `Model.from_profile_with_key(profile, id, key)` | Build & validate a `Model` from a `ProviderProfile` (propagating `pricing_provider`; env-backed vs explicit key) | `{ std.sys.Env }` / — | `{ AiError }` |
+| `Cost` / `CostSource` / `usd_to_nano_usd` / `Cost.merge` | Exact integer `nano_usd: u64` cost (`list_nano_usd`, `source`: `Reported` / `Estimated` / `Partial`, `billing_source`, `usd`, `micro_usd`, `list_usd`, `reported`, `estimated`) and saturating multi-step merge | — | — |
+| `PriceCatalog` (`empty`, `from_entries`, `from_models_dev_json`, `fetch_models_dev`, `provider_profile`, `lookup`, `estimate`, `estimate_decision`) | Pricing & profile catalog with aliases, overrides, context tiers (`tiers` preferred over legacy `context_over_200k`), unanimous-canonical `Compat` lookup, and wire-specific token accounting (`fetch_models_dev` defaults to 32 MiB `max_response_bytes`) | `fetch_models_dev`: `{ http.Client }`; others: — | `from_models_dev_json` / `fetch_models_dev`: `{ AiError }` |
+| `Pricing.Static(catalog)` / `Pricing.ModelsDev(cfg)` | `shareable service Pricing` layers (`Static` in-memory; `ModelsDev` lazy TTL + `If-None-Match`/`304` + configurable `max_response_bytes` + fail-open) | `Static`: —; `ModelsDev`: `{ http.Client, std.sys.Clock }` | — |
+| `Ai.Cost` | Fills missing `Cost` via `Pricing.estimate` using resolved `wire` and `pricing_provider`, without overwriting reported costs (including `0`) | `{ Ai, Pricing }` | — |
+| `AiObserver` / `Ai.Observe` | `shareable service AiObserver` (`on_call(record: CallRecord)`) & middleware emitting one record per completed/failed call (preserving profile `id`) | `{ Ai, AiObserver, std.sys.Clock }` | — |
+| `StreamHandle.resolved_wire / resolved_provider / resolved_pricing_provider / resolved_model / request_id / service_tier / cost` | Accessors for resolved wire/target, pricing provider, wire metadata, and accumulated cost on a stream handle | — | — |
+| `GenerateResponse` / `DecisionResult` / `Usage` cost fields | `GenerateResponse.{cost, request_id, service_tier, wire, pricing_provider}`, `DecisionResult.{usage, cost, request_id}`, `Usage.{cache_write_5m_tokens, cache_write_1h_tokens, reported_cost_nano_usd, reported_list_cost_nano_usd}` | — | — |
 
 ---
 
@@ -115,14 +126,16 @@ Quick reference for humans and coding agents:
 ```mermaid
 flowchart TB
     App["App / Caller"]
-    SDK["Public SDK\nModel · GenerateRequest · generate_text · stream_text · generate_object · run_tools · decide"]
+    SDK["Public SDK\nModel · ProviderProfile · GenerateRequest · generate_text · stream_text · generate_object · run_tools · decide"]
     Pre["Pre-Flight Validation\nvalidate_model · validate_request · effective_capabilities · normalize_tool_messages"]
     Svc["shareable service aiconnect.Ai\n(pull-based linear StreamHandle)"]
-    Layers["Composable Layers\nAi.Live · Ai.Fallback · Ai.Log · Ai.Stub"]
+    Layers["Composable Layers\nAi.Live · Ai.Fallback · Ai.Cost · Ai.Observe · Ai.Log · Ai.Stub"]
+    Obs["Opt-in Pricing & Observability\nPricing (Static · ModelsDev) · AiObserver (CallRecord)"]
     Codecs["Wire Codecs (std.json.Writer & Value)\nopenai · anthropic · google · ollama · decision"]
     Net["Transport & Retry\nhttp.Client.open · http.SseParser · std.json.Framer · std.sys.Clock.sleep"]
 
     App --> SDK --> Pre --> Svc --> Layers --> Codecs --> Net
+    Layers -.-> Obs
 ```
 
 ---
@@ -275,7 +288,7 @@ provide {
     aiconnect.Ai.CircuitBreaker(move breaker, .Some(backup_model)), // 0ms short-circuit when open (or ProviderUnavailable when .None)
     aiconnect.Ai.Fallback(backup_model), // unary + pre-first-token stream failover; adapts flags for backup
     aiconnect.Ai.FallbackChain([backup_a, backup_b], aiconnect.CircuitBreakerConfig { failure_threshold: 2, open_duration_ms: 30_000 }),
-    aiconnect.Ai.Log,                    // emits aiconnect.generate & aiconnect.stream.done (ttft_ms, duration_ms, tokens, used_fallback)
+    aiconnect.Ai.Log,                    // emits aiconnect.generate & aiconnect.stream.done (resolved provider/model, tokens, timing, used_fallback, cost_nano_usd, cost_source, list_cost_nano_usd, request_id)
 } {
     let resp = aiconnect.generate_text(primary_model, req)?
 }
@@ -283,6 +296,7 @@ provide {
 
 - **Runtime capability discovery (`Ai.Live`):** On deterministic HTTP `400`/`422` parameter rejections, `Ai.Live` learns and memoizes per-`(provider, base_url, model)` quirks (`no_cache_fields`, `no_json_schema`, `no_json_mode`, `use_max_completion_tokens`, `no_temperature`, `no_reasoning_effort`, `no_stream_options`), retries up to 3 distinct adaptations, and applies learned quirks before sending Turn 2..N (0 retries). Gateway-wrapped HTTP `5xx` and inline `StreamProtocol` errors carrying explicit parameter/schema rejection phrasing adapt and retry **for that call only** without memoizing into `LiveState.quirks` (so a failover backend cannot poison the primary alias); generic `502`/`503` responses never trigger adaptation.
 - **Pre-first-token stream failover:** `Ai.Fallback`, `Ai.CircuitBreaker`, and `Ai.FallbackChain` peek the first `StreamEvent` on `open_stream`, buffer it on `StreamHandle`, and transparently close the dead handle and fail over if the first event fails with a fallback-eligible error or yields `.Error(...)`.
+- **Structured logging (`Ai.Log`):** Emits `cost_nano_usd`, `cost_source`, `list_cost_nano_usd`, and `request_id` when present, and logs the resolved fallback `provider`/`model` on `aiconnect.stream.open` and `aiconnect.stream.done`.
 
 ### 7. Semantic Decision Triage (`decide`)
 
@@ -298,6 +312,41 @@ let risk = res.prob("direct_risk")
 ```
 
 For `OpenAIJson`, default prompts are in English; static `QUESTIONS:` are emitted before dynamic `STATE:` to keep KV/prefix caches warm, and `max_tokens` defaults to `256`. Override wording via `DecisionConfig.instructions_override` / `system_override`, and tune reliability/caching with `retry_base_ms`, `max_tokens`, `fallback_on_decode_error`, and `prompt_cache_key`. Malformed JSON in `SystemOne`/`SimpleJev` fails fast instead of returning silent default probabilities.
+
+### 8. Cost Observability, Pricing & Provider Profiles
+
+Define reusable endpoint/auth profiles with `ProviderProfile` and `AuthScheme` (`.ProviderDefault`, `.Bearer`, `.XApiKey`, `.XGoogApiKey`, `.None`) — either explicitly or derived via `PriceCatalog.provider_profile(catalog, provider_id)` — and construct models with `Model.from_profile(profile, id)` (reads `api_key_envs` / `base_url_envs` via `std.sys.Env`) or `Model.from_profile_with_key(profile, id, key)` (no env access):
+
+```blood
+let profile = aiconnect.ProviderProfile {
+    id: "my-gateway",
+    wire: .Compat,
+    base_url: "https://gateway.example/v1",
+    api_key_envs: ["GATEWAY_API_KEY"],
+    auth: .Bearer,
+    pricing_provider: "openai",
+}
+let model = aiconnect.Model.from_profile(profile, "gpt-4o-mini")?
+
+provide {
+    http.Client.Live,
+    std.sys.Clock.Live,
+    aiconnect.Pricing.ModelsDev(aiconnect.ModelsDevConfig {}), // or Pricing.Static(catalog)
+    MyObserver,                                                // implements aiconnect.AiObserver
+    aiconnect.Ai.Live,
+    aiconnect.Ai.Cost,                                         // place before Ai.Observe so records include cost
+    aiconnect.Ai.Observe,
+} {
+    let resp = aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("Hello"))?
+    // resp.cost: Option<Cost>, resp.request_id, resp.service_tier
+}
+```
+
+- **Exact monetary representation (`Cost`):** Stores integer `nano_usd: u64` (`NANO_USD_PER_USD = 1_000_000_000u64`; convert via `usd_to_nano_usd`, inspect via `.usd()`, `.micro_usd()`, `.list_usd()`), optional `list_nano_usd`, `source: CostSource` (`.Reported`, `.Estimated`, `.Partial`), and `billing_source`. `Cost.merge` uses saturating addition across multi-step calls, degrades to `.Partial` if any step lacks a cost, and marks conflicting non-empty `billing_source` values as `"mixed"`.
+- **Passive wire extraction:** OpenAI/Compat, Anthropic, Google Gemini, and `decide` extract `usage.cost`, `list_cost` / `cost_details.upstream_inference_cost`, `billing_source` (setting `"byok"` when `is_byok: true`), Anthropic `cache_creation.{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}` (`cache_write_5m_tokens`, `cache_write_1h_tokens`), `x-litellm-response-cost*` headers, request IDs (`x-request-id`, `request-id`, `anthropic-request-id`, `x-oneapi-request-id`, or body `id` / `responseId`), and `service_tier`. For `request_id`, HTTP headers take precedence over body `id` / `responseId` (across unary, streaming, and `decide`). For `cost`, body values win over HTTP headers, and a reported `0` is preserved as `.Some(Cost.reported(0u64, ...))` (e.g., plan-covered or free-tier calls) instead of being replaced by an estimate.
+- **Opt-in `Pricing` & `Ai.Cost`:** `Pricing.ModelsDev` lazily fetches `DEFAULT_MODELS_DEV_URL` (`https://models.dev/api.json?type=all`) with `ttl_ms` caching, `If-None-Match` / `304` revalidation, `max_response_bytes` (default `33_554_432`), `Accept: application/json`, `User-Agent: aiconnect.blood`, `retry_cooldown_ms`, and fail-open retention of the previous catalog (reapplying `aliases` and `overrides`). Use `Pricing.Static(catalog)` for offline or custom `PriceCatalog` tables. `Ai.Cost` fills missing `Cost` via `Pricing.estimate` (using resolved `wire` and `pricing_provider`) without overwriting any provider-reported cost.
+- **Scoped `AiObserver` & `Ai.Observe`:** Implement `shareable service AiObserver` (`fn on_call(record: CallRecord)`) and wire it per session or call in `provide { ... }`. Always stack `Ai.Cost` **before** `Ai.Observe` (and `Ai.Log`) so emitted `CallRecord` values and logs receive enriched `cost`.
+- **Stateless by design:** `aiconnect.blood` ships no hardcoded price tables, no billing database or period aggregation, and no subscription quota trackers — persist or aggregate `CallRecord` entries in your application's `AiObserver` layer.
 
 ---
 

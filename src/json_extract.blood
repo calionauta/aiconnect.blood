@@ -165,6 +165,69 @@ pub fn get_bool(v: std.json.Value, key: str) -> Option<bool> {
     }
 }
 
+priv fn json_usd_field(v: std.json.Value, key: str) -> Option<u64> {
+    match get_f64(v, key) {
+        .Some(f) => aiconnect.usd_to_nano_usd(f)
+        .None => .None
+    }
+}
+
+/// Parse a USD decimal or scientific-notation header value into integer nano-USD.
+pub fn parse_usd_header(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let val = match try std.num.parse_f64(trimmed) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    aiconnect.usd_to_nano_usd(val)
+}
+
+/// Extract reported cost, list/allowance cost, and billing source from a wire `usage` object.
+pub fn extract_wire_cost(u: std.json.Value) -> (Option<u64>, Option<u64>, str) {
+    let cost_nano = json_usd_field(u, "cost")
+    let list_nano: Option<u64> = .None
+    let billing_source = ""
+    if u.get_view("opencode") is .Some(oc) {
+        if get_str(oc, "billing_source") is .Some(bs) {
+            billing_source = bs.trim().clone()
+        }
+        list_nano = json_usd_field(oc, "list_cost")
+        if list_nano.is_none() {
+            list_nano = json_usd_field(oc, "allowance")
+        }
+    }
+    if list_nano.is_none() {
+        if u.get_view("cost_details") is .Some(cd) {
+            list_nano = json_usd_field(cd, "upstream_inference_cost")
+        }
+    }
+    if billing_source.is_empty() && get_bool(u, "is_byok") == .Some(true) {
+        billing_source = "byok"
+    }
+    (cost_nano, list_nano, billing_source)
+}
+
+/// Combine body and header reported costs into a `Cost` (`body` takes precedence over `header`).
+/// Returns `.None` when neither source reported a cost (preserving `.Some(0u64)` as reported).
+pub fn build_reported_cost(
+    cost_nano: Option<u64>,
+    list_nano: Option<u64>,
+    billing_source: str,
+    header_cost_nano: Option<u64>,
+) -> Option<aiconnect.Cost> {
+    let effective = match cost_nano {
+        .Some(n) => n
+        .None => match header_cost_nano {
+            .Some(n) => n
+            .None => return .None
+        }
+    }
+    .Some(aiconnect.Cost.reported(effective, list_nano, billing_source))
+}
+
 /// Normalize a JSON Schema for OpenAI strict mode compliance and return `(schema, is_strict)`.
 /// Injects `additionalProperties: false` on object nodes when absent and strips keywords
 /// forbidden by OpenAI strict structured outputs before evaluating strictness.
