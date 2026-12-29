@@ -3796,3 +3796,92 @@ test "Ai.FallbackChain skips two open circuits in 0ms to hit model 3, supports p
     }
 }
 
+test "compat alias emits explicit reasoning_effort none while preserving temperature and Ai.Negotiate strips it on 400" {
+    // 1. Explicit "none" (including padded/uppercase) is sent on .Compat alias (caps.reasoning == false)
+    //    while temperature remains allowed.
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply {
+                status: 200,
+                body: r#"{"model":"gemini-3.5-flash-lite","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok1"}}]}"#,
+            },
+            SeqReply {
+                status: 200,
+                body: r#"{"model":"gemini-3.5-flash-lite","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok2"}}]}"#,
+            },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let alias = aiconnect.Model.new(.Compat, "gemini-3.5-flash-lite")
+            .with_base_url("https://gw.local/v1")
+            .with_max_retries(0)
+            .build()?
+        assert !alias.capabilities.reasoning
+        let r1 = aiconnect.generate_text(
+            alias,
+            aiconnect.GenerateRequest.prompt("hi")
+                .with_reasoning_effort("none")
+                .with_temperature(0.4),
+        )?
+        assert r1.text == "ok1"
+        let r2 = aiconnect.generate_text(
+            alias,
+            aiconnect.GenerateRequest.prompt("hi2")
+                .with_reasoning_effort("  NONE  ")
+                .with_temperature(0.4),
+        )?
+        assert r2.text == "ok2"
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        let b0 = parse_req_json(sent[0])
+        assert json_get(b0, "reasoning_effort").as_str() == .Some("none")
+        assert json_get(b0, "temperature").as_f64() == .Some(0.4)
+        let b1 = parse_req_json(sent[1])
+        assert json_get(b1, "reasoning_effort").as_str() == .Some("none")
+        assert json_get(b1, "temperature").as_f64() == .Some(0.4)
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 2. HTTP 400 rejecting reasoning_effort on explicit "none" triggers Ai.Negotiate stripping & memoization.
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 400, body: r#"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}"# },
+            SeqReply { status: 200, body: r#"{"model":"strict-alias","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"adapted"}}]}"# },
+            SeqReply { status: 200, body: r#"{"model":"strict-alias","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"memoized"}}]}"# },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let alias = aiconnect.Model.new(.Compat, "strict-alias")
+            .with_base_url("https://strict-gw.local/v1")
+            .with_max_retries(0)
+            .build()?
+        let req = aiconnect.GenerateRequest.prompt("hi")
+            .with_reasoning_effort("none")
+            .with_temperature(0.4)
+        let r1 = aiconnect.generate_text(alias, req)?
+        assert r1.text == "adapted"
+        assert r1.attempts == 2u64
+        let r2 = aiconnect.generate_text(alias, req)?
+        assert r2.text == "memoized"
+        assert r2.attempts == 1u64
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3
+        let b0 = parse_req_json(sent[0])
+        assert json_get(b0, "reasoning_effort").as_str() == .Some("none")
+        assert json_get(b0, "temperature").as_f64() == .Some(0.4)
+        let b1 = parse_req_json(sent[1])
+        assert !json_has(b1, "reasoning_effort")
+        assert json_get(b1, "temperature").as_f64() == .Some(0.4)
+        let b2 = parse_req_json(sent[2])
+        assert !json_has(b2, "reasoning_effort")
+        assert json_get(b2, "temperature").as_f64() == .Some(0.4)
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+

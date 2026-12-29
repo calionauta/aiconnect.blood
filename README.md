@@ -4,7 +4,7 @@
 >
 > Ship reliable LLM integrations without framework bloat or extra package grants: compile-time `@derive(std.JsonSchema)` output with automatic 1-shot diagnostic repair, real chunk-by-chunk cancelable streaming, multi-step tool loops with human-in-the-loop pause, semantic decision triage, and composable `service`/`layer` middleware (`Ai.Fallback`, `Ai.Log`, and 100% offline `Ai.Stub`).
 
-`Version: v0.5.0` · `Blood: 0.0.25` · `Deps: http only (zero extra grants)` · `Tests: 100% offline` · `License: MIT`
+`Version: v0.5.1` · `Blood: 0.0.25` · `Deps: http only (zero extra grants)` · `Tests: 100% offline` · `License: MIT`
 
 ---
 
@@ -54,7 +54,7 @@ Add `aiconnect` to your `package.blood`. **No additional `Grant` entries are nee
 ```blood
 Dep {
     name: "aiconnect"
-    source: .Git { url: "https://github.com/calionauta/aiconnect.blood.git", tag: "v0.5.0" }
+    source: .Git { url: "https://github.com/calionauta/aiconnect.blood.git", tag: "v0.5.1" }
 }
 ```
 
@@ -135,7 +135,7 @@ flowchart TB
 | Google Gemini | `.Google` | `generateContent` / `streamGenerateContent?alt=sse` | `GEMINI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY` | `GEMINI_BASE_URL`, `GOOGLE_GENERATIVE_AI_BASE_URL` | Uses `thinkingBudget` on `gemini-2.5*` and `thinkingLevel` on `gemini-3*`; supports explicit caching (`cachedContent`, `create_cached_content`, `delete_cached_content`, `cachedContentTokenCount`); maps `blockReason` → `GenerationBlocked`; strips unsupported keywords from `responseSchema`; separates `thought: true` parts; `ImageBase64` only |
 | OpenRouter | `.OpenRouter` | OpenAI-compatible `/api/v1/chat/completions` | `OPENROUTER_API_KEY` | `OPENROUTER_BASE_URL` | `Model.from_env("openrouter/openai/gpt-4o-mini")` preserves nested `'/'` in model ID |
 | Ollama | `.Ollama` | Native `/api/chat` (NDJSON) | *(none required)* | `OLLAMA_HOST` | Defaults to `http://127.0.0.1:11434`; supports `think` from `reasoning_effort`; native JSON Schema in `format`; `ImageBase64` only |
-| Compat / Gateway | `.Compat` | Generic OpenAI-compatible | `COMPAT_API_KEY` *(optional)* | `COMPAT_BASE_URL` *(required)* | For vLLM, llama.cpp, LM Studio, `new-api`; detects reasoning models, gates `reasoning_effort`, decodes `reasoning`, forwards `prompt_cache_key` |
+| Compat / Gateway | `.Compat` | Generic OpenAI-compatible | `COMPAT_API_KEY` *(optional)* | `COMPAT_BASE_URL` *(required)* | For vLLM, llama.cpp, LM Studio, `new-api`; detects reasoning models, gates active `reasoning_effort` (and forwards explicit `"none"` on non-OpenAI-reasoning aliases while keeping `temperature`), decodes `reasoning`, forwards `prompt_cache_key` |
 
 ---
 

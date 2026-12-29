@@ -101,8 +101,11 @@ pub fn encode_request_with_options(
         w.field_str("type", "json_object")
         w.end_object()
     }
-    if caps.reasoning && aiconnect.is_active_reasoning_effort(req.reasoning_effort) {
-        w.field_str("reasoning_effort", req.reasoning_effort)
+    let effort = req.reasoning_effort.trim()
+    let effort_lower = aiconnect.lower_ascii(effort)
+    let explicit_none = effort_lower == "none" && !aiconnect.is_openai_reasoning_model(model)
+    if (caps.reasoning && aiconnect.is_active_reasoning_effort(effort)) || explicit_none {
+        w.field_str("reasoning_effort", if explicit_none { "none" } else { effort })
     }
     if !req.prompt_cache_key.trim().is_empty() {
         w.field_str("prompt_cache_key", req.prompt_cache_key.trim())
