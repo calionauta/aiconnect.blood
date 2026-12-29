@@ -1,0 +1,552 @@
+// BLOOD_COMPAT_WORKAROUND(0.0.25):
+// Temporary `http.Client` wrapping layer providing zero-`fork` incremental SSE streaming for
+// cleartext `http://` URLs while delegating `https://` (and non-`http://`) URLs to the inner
+// `http.Client` (such as `http.ClientFetch`).
+//
+// Upstream `anomalyco/blood` 0.0.25 blockers requiring this layer:
+// 1. False-positive `worker_violation` refusals in `pkg/http` internals when `http.Client.Reactor`
+//    or `http.Client.Live` (`execute_all` batch DNS using `fork`) runs inside threaded hosts.
+// 2. `http.Tls` is not marked `shareable` in `pkg/http`, so a `shareable layer: http.Client` cannot
+//    hold `http.Tls` across `open`/`read_body`/`close_body`; cleartext `http://` therefore runs
+//    directly on `http.HttpStream` under `provide { http.TlsNone }`, while `https://` delegates
+//    cleanly to the inner `http.Client`.
+//
+// Sunset path (1 step once Blood fixes both blockers):
+// Replace the `HttpTransport` layer body with a pure pass-through to the inner `http.Client`
+// (or `http.Client.Reactor`) with zero breaking caller changes. Callers can also switch off
+// incremental cleartext immediately via `HttpTransportConfig.passthrough()`.
+namespace aiconnect
+
+/// Transport policy for [[HttpTransport]] with fail-closed defaults (HTTPS public only).
+@derive(Eq, Show, Copy)
+pub struct HttpTransportConfig {
+    /// Permits cleartext `http://` requests when `true`.
+    pub allow_http: bool = false,
+    /// Permits dialing non-global RFC 6890 addresses when `true`.
+    pub allow_private_ips: bool = false,
+    /// Uses `http.HttpStream` for cleartext `http://` requests when `true`.
+    /// Set to `false` (or use [[HttpTransportConfig.passthrough]]) to bypass all slot state and
+    /// delegate every call directly to the inner `http.Client`.
+    pub incremental_cleartext: bool = true,
+    /// Maximum bytes pulled per underlying transport read (`0` uses `http.STREAM_READ_CHUNK_BYTES`).
+    pub read_chunk_bytes: u64 = http.STREAM_READ_CHUNK_BYTES,
+}
+
+/// Fail-closed default configuration (HTTPS public hosts only, incremental cleartext enabled).
+pub fn HttpTransportConfig.default() -> HttpTransportConfig {
+    HttpTransportConfig {}
+}
+
+/// Preset for local/private HTTP gateways (for example Ollama, llama.cpp, vLLM, or `new-api`).
+pub fn HttpTransportConfig.local_gateway() -> HttpTransportConfig {
+    HttpTransportConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        incremental_cleartext: true,
+    }
+}
+
+/// Instant kill-switch and future Blood deprecation mode: delegates every call directly to the
+/// inner `http.Client` with zero slot allocation.
+pub fn HttpTransportConfig.passthrough() -> HttpTransportConfig {
+    HttpTransportConfig {
+        incremental_cleartext: false,
+    }
+}
+
+priv linear struct TransportSlot {
+    gen: u32,
+    in_use: bool,
+    closed_pending: bool,
+    method: http.Method,
+    url: str,
+    pending: Vec<u8>,
+    pending_off: u64,
+    eof: bool,
+    stream: Option<http.HttpStream>,
+}
+
+priv linear struct TransportState {
+    cap: http.BodyMintCap,
+    slots: Vec<TransportSlot>,
+}
+
+priv fn transport_state_new() -> TransportState {
+    TransportState {
+        cap: http.next_client_issuer(),
+        slots: Vec.new_linear<TransportSlot>(),
+    }
+}
+
+priv fn next_slot_gen(g: u32) -> u32 {
+    if g == 0xFFFF_FFFFu32 { 1u32 } else { g + 1u32 }
+}
+
+priv fn reset_slot(mut slot: TransportSlot) {
+    slot.in_use = false
+    slot.closed_pending = false
+    slot.pending = []
+    slot.pending_off = 0u64
+    slot.eof = false
+    slot.gen = next_slot_gen(slot.gen)
+}
+
+priv fn stream_cfg_from_transport(cfg: HttpTransportConfig) -> http.StreamConfig {
+    http.StreamConfig {
+        allow_http: cfg.allow_http,
+        allow_private_ips: cfg.allow_private_ips,
+        read_chunk_bytes: cfg.read_chunk_bytes,
+        max_head_bytes: http.MAX_REPLY_HEAD,
+        max_body_bytes: .None,
+    }
+}
+
+priv fn is_idle_timeout(err: http.ClientError) -> bool {
+    match err {
+        http.ClientError.Request {
+            kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Idle },
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+priv fn is_cleartext_http_url(url: str) -> bool {
+    let s = url.trim_start()
+    if s.len() < 7u64 { return false }
+    (s.byte(0u64) | 0x20u8) == 'h'
+        && (s.byte(1u64) | 0x20u8) == 't'
+        && (s.byte(2u64) | 0x20u8) == 't'
+        && (s.byte(3u64) | 0x20u8) == 'p'
+        && s.byte(4u64) == ':'
+        && s.byte(5u64) == '/'
+        && s.byte(6u64) == '/'
+}
+
+priv fn should_handle_cleartext(cfg: HttpTransportConfig, url: str) -> bool {
+    cfg.incremental_cleartext && is_cleartext_http_url(url)
+}
+
+priv fn insecure_http_error(method: http.Method, url: str) -> http.ClientError {
+    http.ClientError.Request {
+        method,
+        url: url.clone(),
+        kind: http.RequestError.Insecure,
+    }
+}
+
+priv fn close_stream_opt(move s_opt: Option<http.HttpStream>) needs { std.sys.Net, std.sys.Poll } {
+    provide { http.TlsNone } {
+        match move s_opt {
+            .Some(s) => http.HttpStream.close(move s),
+            .None => (),
+        }
+    }
+}
+
+priv fn close_stream(move s: http.HttpStream) needs { std.sys.Net, std.sys.Poll } {
+    provide { http.TlsNone } {
+        http.HttpStream.close(move s)
+    }
+}
+
+priv fn transport_cap(store: std.sync.Mutex<TransportState>) -> http.BodyMintCap {
+    std.sync.Mutex.with<TransportState, http.BodyMintCap>(store, |mut st: TransportState| -> http.BodyMintCap {
+        st.cap
+    })
+}
+
+priv fn transport_shutdown(move store: std.sync.Mutex<TransportState>) needs { std.sys.Net, std.sys.Poll } {
+    let TransportState { slots, .. } = std.sync.Mutex.into_inner<TransportState>(move store)
+    for slot in move slots {
+        let TransportSlot { stream, .. } = move slot
+        close_stream_opt(move stream)
+    }
+}
+
+priv fn transport_alloc(
+    store: std.sync.Mutex<TransportState>,
+    method: http.Method,
+    url: str,
+    move stream: http.HttpStream,
+) -> http.BodyHandle needs { std.sys.Net, std.sys.Poll } {
+    let (handle, stale): (http.BodyHandle, Option<http.HttpStream>) =
+        std.sync.Mutex.with<TransportState, (http.BodyHandle, Option<http.HttpStream>)>(
+            store,
+            |mut st: TransportState| -> (http.BodyHandle, Option<http.HttpStream>) {
+                for i in 0u64..st.slots.len() {
+                    if !st.slots[i].in_use {
+                        let gen: u32 = st.slots[i].gen
+                        st.slots[i].in_use = true
+                        st.slots[i].closed_pending = false
+                        st.slots[i].method = method
+                        st.slots[i].url = url.clone()
+                        st.slots[i].pending = []
+                        st.slots[i].pending_off = 0u64
+                        st.slots[i].eof = false
+                        let old: Option<http.HttpStream> =
+                            std.mem.replace<Option<http.HttpStream>>(mut st.slots[i].stream, .Some(move stream))
+                        return (http.BodyHandle.mint(st.cap, i.to_u32(), gen), move old)
+                    }
+                }
+                let idx: u32 = st.slots.len().to_u32()
+                let gen: u32 = 1u32
+                st.slots.push_linear(TransportSlot {
+                    gen,
+                    in_use: true,
+                    closed_pending: false,
+                    method,
+                    url: url.clone(),
+                    pending: [],
+                    pending_off: 0u64,
+                    eof: false,
+                    stream: .Some(move stream),
+                })
+                (http.BodyHandle.mint(st.cap, idx, gen), .None)
+            },
+        )
+    close_stream_opt(move stale)
+    move handle
+}
+
+priv fn transport_open(
+    store: std.sync.Mutex<TransportState>,
+    cfg: HttpTransportConfig,
+    req: http.ClientRequest,
+) -> http.OpenedResponse needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { http.ClientError } {
+    if !should_handle_cleartext(cfg, req.url) {
+        return http.Client.open(req)?
+    }
+    if !cfg.allow_http {
+        fail insecure_http_error(req.method, req.url)
+    }
+    let stream: http.HttpStream = provide { http.TlsNone } {
+        http.HttpStream.open(req, stream_cfg_from_transport(cfg))?
+    }
+    let status: u16 = http.HttpStream.status(stream)
+    let headers: http.ClientHeaders = http.HttpStream.headers(stream)
+    let handle: http.BodyHandle = transport_alloc(store, req.method, req.url, move stream)
+    http.OpenedResponse.new(status, move headers, move handle)
+}
+
+priv enum CheckoutResult {
+    Ready { chunk: http.ClientBodyChunk },
+    CheckedOut { stream: http.HttpStream },
+    Failed { err: http.ClientError },
+}
+
+priv fn slice_pending(mut slot: TransportSlot, max_bytes: u64) -> http.ClientBodyChunk {
+    let total: u64 = slot.pending.len()
+    let avail: u64 = total - slot.pending_off
+    let take: u64 = if max_bytes < avail { max_bytes } else { avail }
+    let out: Vec<u8> = []
+    out.reserve(take)
+    let start: u64 = slot.pending_off
+    let end: u64 = start + take
+    out.push_bytes(slot.pending[start..end])
+    slot.pending_off = end
+    let drained: bool = end >= total
+    if drained {
+        slot.pending = []
+        slot.pending_off = 0u64
+    }
+    http.ClientBodyChunk {
+        data: move out,
+        done: slot.eof && drained,
+    }
+}
+
+priv fn checkout_for_read(
+    store: std.sync.Mutex<TransportState>,
+    slot_idx: u32,
+    gen: u32,
+    max_bytes: u64,
+) -> CheckoutResult {
+    std.sync.Mutex.with<TransportState, CheckoutResult>(store, |mut st: TransportState| -> CheckoutResult {
+        let idx: u64 = slot_idx.to_u64()
+        if idx >= st.slots.len() || !st.slots[idx].in_use || st.slots[idx].gen != gen {
+            return .Failed { err: http.invalid_body_handle_error(.Get, "", "stale or closed body handle") }
+        }
+        if st.slots[idx].closed_pending {
+            return .Failed { err: http.invalid_body_handle_error(st.slots[idx].method, st.slots[idx].url, "body handle closed") }
+        }
+        let has_pending: bool = st.slots[idx].pending_off < st.slots[idx].pending.len()
+        if max_bytes == 0u64 {
+            return .Ready { chunk: http.ClientBodyChunk { data: [], done: st.slots[idx].eof && !has_pending } }
+        }
+        if has_pending {
+            return .Ready { chunk: slice_pending(mut st.slots[idx], max_bytes) }
+        }
+        if st.slots[idx].eof {
+            return .Ready { chunk: http.ClientBodyChunk { data: [], done: true } }
+        }
+        let taken: Option<http.HttpStream> =
+            std.mem.replace<Option<http.HttpStream>>(mut st.slots[idx].stream, .None)
+        match move taken {
+            .Some(s) => .CheckedOut { stream: move s },
+            .None => .Failed { err: http.invalid_body_handle_error(st.slots[idx].method, st.slots[idx].url, "concurrent read on body handle") },
+        }
+    })
+}
+
+priv fn checkin_after_chunk(
+    store: std.sync.Mutex<TransportState>,
+    slot_idx: u32,
+    gen: u32,
+    move stream: http.HttpStream,
+    move rest: Vec<u8>,
+) -> Option<http.HttpStream> {
+    std.sync.Mutex.with<TransportState, Option<http.HttpStream>>(store, |mut st: TransportState| -> Option<http.HttpStream> {
+        let idx: u64 = slot_idx.to_u64()
+        if idx >= st.slots.len() || st.slots[idx].gen != gen || !st.slots[idx].in_use {
+            return .Some(move stream)
+        }
+        if st.slots[idx].closed_pending {
+            reset_slot(mut st.slots[idx])
+            return .Some(move stream)
+        }
+        st.slots[idx].pending = move rest
+        st.slots[idx].pending_off = 0u64
+        let old: Option<http.HttpStream> =
+            std.mem.replace<Option<http.HttpStream>>(mut st.slots[idx].stream, .Some(move stream))
+        move old
+    })
+}
+
+priv fn checkin_eof(
+    store: std.sync.Mutex<TransportState>,
+    slot_idx: u32,
+    gen: u32,
+) {
+    std.sync.Mutex.with<TransportState, ()>(store, |mut st: TransportState| {
+        let idx: u64 = slot_idx.to_u64()
+        if idx >= st.slots.len() || st.slots[idx].gen != gen || !st.slots[idx].in_use {
+            return
+        }
+        st.slots[idx].eof = true
+        if st.slots[idx].closed_pending {
+            reset_slot(mut st.slots[idx])
+        }
+    })
+}
+
+priv fn checkin_idle_timeout(
+    store: std.sync.Mutex<TransportState>,
+    slot_idx: u32,
+    gen: u32,
+    move stream: http.HttpStream,
+) -> Option<http.HttpStream> {
+    std.sync.Mutex.with<TransportState, Option<http.HttpStream>>(store, |mut st: TransportState| -> Option<http.HttpStream> {
+        let idx: u64 = slot_idx.to_u64()
+        if idx >= st.slots.len() || st.slots[idx].gen != gen || !st.slots[idx].in_use || st.slots[idx].closed_pending {
+            if idx < st.slots.len() && st.slots[idx].gen == gen && st.slots[idx].closed_pending {
+                reset_slot(mut st.slots[idx])
+            }
+            return .Some(move stream)
+        }
+        let old: Option<http.HttpStream> =
+            std.mem.replace<Option<http.HttpStream>>(mut st.slots[idx].stream, .Some(move stream))
+        move old
+    })
+}
+
+priv fn split_chunk(move data: Vec<u8>, max_bytes: u64) -> (Vec<u8>, Vec<u8>) {
+    if data.len() <= max_bytes {
+        return (move data, [])
+    }
+    let out: Vec<u8> = []
+    out.reserve(max_bytes)
+    out.push_bytes(data[0u64..max_bytes])
+    let rest: Vec<u8> = []
+    rest.reserve(data.len() - max_bytes)
+    rest.push_bytes(data[max_bytes..data.len()])
+    (move out, move rest)
+}
+
+priv fn transport_read_slot(
+    store: std.sync.Mutex<TransportState>,
+    slot_idx: u32,
+    gen: u32,
+    max_bytes: u64,
+) -> http.ClientBodyChunk needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError } {
+    let checked: CheckoutResult = checkout_for_read(store, slot_idx, gen, max_bytes)
+    let stream: http.HttpStream = match move checked {
+        .Ready { chunk } => return move chunk,
+        .Failed { err } => fail err,
+        .CheckedOut { stream } => move stream,
+    }
+    let next_res: Result<Option<Vec<u8>>, http.ClientError> = provide { http.TlsNone } {
+        try http.HttpStream.next_chunk(mut stream)
+    }
+    match move next_res {
+        .Ok(.Some(data)) => {
+            let (out, rest): (Vec<u8>, Vec<u8>) = split_chunk(move data, max_bytes)
+            let drop_opt: Option<http.HttpStream> =
+                checkin_after_chunk(store, slot_idx, gen, move stream, move rest)
+            let closed_raced: bool = drop_opt is .Some(_)
+            close_stream_opt(move drop_opt)
+            http.ClientBodyChunk { data: move out, done: closed_raced }
+        },
+        .Ok(.None) => {
+            close_stream(move stream)
+            checkin_eof(store, slot_idx, gen)
+            http.ClientBodyChunk { data: [], done: true }
+        },
+        .Err(err) => {
+            if is_idle_timeout(err) {
+                let drop_opt: Option<http.HttpStream> =
+                    checkin_idle_timeout(store, slot_idx, gen, move stream)
+                close_stream_opt(move drop_opt)
+            } else {
+                close_stream(move stream)
+                checkin_eof(store, slot_idx, gen)
+            }
+            fail err
+        },
+    }
+}
+
+priv fn transport_close_slot(
+    store: std.sync.Mutex<TransportState>,
+    slot_idx: u32,
+    gen: u32,
+) needs { std.sys.Net, std.sys.Poll } {
+    let to_close: Option<http.HttpStream> = std.sync.Mutex.with<TransportState, Option<http.HttpStream>>(
+        store,
+        |mut st: TransportState| -> Option<http.HttpStream> {
+            let idx: u64 = slot_idx.to_u64()
+            if idx >= st.slots.len() || !st.slots[idx].in_use || st.slots[idx].gen != gen {
+                return .None
+            }
+            let taken: Option<http.HttpStream> =
+                std.mem.replace<Option<http.HttpStream>>(mut st.slots[idx].stream, .None)
+            st.slots[idx].pending = []
+            st.slots[idx].pending_off = 0u64
+            match move taken {
+                .Some(s) => {
+                    reset_slot(mut st.slots[idx])
+                    .Some(move s)
+                },
+                .None => {
+                    // Reader holds the linear HttpStream; it will close and reclaim.
+                    st.slots[idx].closed_pending = true
+                    .None
+                },
+            }
+        },
+    )
+    close_stream_opt(move to_close)
+}
+
+priv fn transport_exec_one(
+    store: std.sync.Mutex<TransportState>,
+    cfg: HttpTransportConfig,
+    req: http.ClientRequest,
+    kept_bytes: u64,
+) -> http.ClientResponse needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { http.ClientError } {
+    if !should_handle_cleartext(cfg, req.url) {
+        return http.Client.execute(req)?
+    }
+    if !cfg.allow_http {
+        fail insecure_http_error(req.method, req.url)
+    }
+    let opened: http.OpenedResponse = transport_open(store, cfg, req)?
+    let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+    let cap: http.BodyMintCap = transport_cap(store)
+    let parts_opt: Option<(u32, u32)> = http.BodyHandle.parts(cap, body)
+    defer {
+        match http.BodyHandle.unpack(cap, move body) {
+            .Some((s, g)) => transport_close_slot(store, s, g),
+            .None => (),
+        }
+    }
+    let .Some((slot_idx, gen)) = parts_opt else {
+        fail http.invalid_body_handle_error(req.method, req.url, "body handle issuer mismatch")
+    }
+    let out: Vec<u8> = []
+    loop {
+        let ask: u64 = http.client_batch_next_read(http.client_batch_budget(req, out.len(), kept_bytes))
+        let chunk: http.ClientBodyChunk = transport_read_slot(store, slot_idx, gen, ask)?
+        let http.ClientBodyChunk { data, done } = move chunk
+        http.client_batch_append(req, status, headers, kept_bytes, mut out, data.view_of())?
+        if done {
+            break
+        }
+    }
+    http.ClientResponse {
+        status,
+        headers,
+        body: move out,
+        method: req.method,
+        url: req.url.clone(),
+    }
+}
+
+priv fn transport_execute_all(
+    store: std.sync.Mutex<TransportState>,
+    cfg: HttpTransportConfig,
+    reqs: [http.ClientRequest],
+) -> Vec<Result<http.ClientResponse, http.ClientError>> needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+    out.reserve(reqs.len())
+    let kept_bytes: u64 = 0u64
+    for req in reqs {
+        let res: Result<http.ClientResponse, http.ClientError> =
+            try transport_exec_one(store, cfg, req, kept_bytes)
+        if res is .Ok(resp) {
+            kept_bytes += resp.body.len()
+        }
+        out.push(move res)
+    }
+    out
+}
+
+/// Blood 0.0.25-compatible streaming `http.Client` wrapping layer backed by `http.HttpStream` for
+/// cleartext `http://` URLs and delegating `https://` (or all calls when
+/// `!config.incremental_cleartext`) to the inner `http.Client`.
+pub layer HttpTransport(config: HttpTransportConfig): http.Client
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let store: std.sync.Mutex<TransportState> =
+        std.sync.Mutex.new<TransportState>(transport_state_new())
+    defer transport_shutdown(move store)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if !config.incremental_cleartext {
+            return http.Client.open(req)?
+        }
+        transport_open(store, config, req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        if !config.incremental_cleartext {
+            return http.Client.read_body(mut handle, max_bytes)?
+        }
+        let cap: http.BodyMintCap = transport_cap(store)
+        match http.BodyHandle.parts(cap, handle) {
+            .Some((slot_idx, gen)) => transport_read_slot(store, slot_idx, gen, max_bytes)?,
+            .None => http.Client.read_body(mut handle, max_bytes)?,
+        }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        if !config.incremental_cleartext {
+            return http.Client.close_body(move handle)?
+        }
+        let cap: http.BodyMintCap = transport_cap(store)
+        match http.BodyHandle.parts(cap, handle) {
+            .Some(_) => {
+                let .Some((slot_idx, gen)) = http.BodyHandle.unpack(cap, move handle) else {
+                    fail http.invalid_body_handle_error(.Get, "", "body handle issuer mismatch")
+                }
+                transport_close_slot(store, slot_idx, gen)
+            },
+            .None => http.Client.close_body(move handle)?,
+        }
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        if !config.incremental_cleartext {
+            return http.Client.execute_all(reqs, max_in_flight)
+        }
+        let _ = max_in_flight
+        transport_execute_all(store, config, reqs)
+    }
+}

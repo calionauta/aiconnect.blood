@@ -4218,3 +4218,171 @@ test "stream_text populates GenerateResponse.ttft_ms from Ai.Live clock and pres
     }
 }
 
+priv fn read_all_client_chunks(move handle: http.BodyHandle) -> (str, u64) needs { http.Client } fails { http.ClientError } {
+    defer http.Client.close_body_quiet(move handle)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunks: u64 = 0u64
+    loop {
+        let chunk = http.Client.read_body(mut handle, 1024u64)?
+        let http.ClientBodyChunk { data, done } = move chunk
+        if data.len() > 0u64 {
+            out.push_bytes(data.view_of())
+            chunks += 1u64
+        }
+        if done {
+            break
+        }
+    }
+    let text = try { out.to_str()? } catch {
+        _ => fail http.invalid_body_handle_error(.Get, "", "utf8 decode failed in test")
+    }
+    (text, chunks)
+}
+
+priv fn is_insecure_request_error(err: http.ClientError) -> bool {
+    match err {
+        http.ClientError.Request { kind: http.RequestError.Insecure, .. } => true
+        _ => false
+    }
+}
+
+test "HttpTransportConfig.default fails fast on cleartext http without delegating" {
+    let cfg = aiconnect.HttpTransportConfig.default()
+    assert !cfg.allow_http
+    assert !cfg.allow_private_ips
+    assert cfg.incremental_cleartext
+
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Test,
+        std.sys.Clock.Fixed,
+        http.LiteralLookup,
+        http.Client.Stub(.empty()),
+        aiconnect.HttpTransport(cfg),
+    } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "ok")
+
+        let urls = [
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "HTTP://127.0.0.1:8080/v1/chat/completions",
+            "  http://127.0.0.1:8080/v1/chat/completions",
+        ]
+        for url in urls {
+            let res = try http.Client.open(http.ClientRequest.post(url))
+            match move res {
+                .Ok(opened) => {
+                    http.OpenedResponse.close(move opened)?
+                    assert false
+                }
+                .Err(err) => assert is_insecure_request_error(err)
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let batch = http.Client.execute_all([
+            http.ClientRequest.post("http://127.0.0.1:8080/v1/chat/completions"),
+            http.ClientRequest.post("https://api.example.com/v1/chat/completions"),
+        ], 2u64)
+        assert batch.len() == 2u64
+        match batch[0] {
+            .Err(err) => assert is_insecure_request_error(err)
+            .Ok(_) => assert false
+        }
+        match batch[1] {
+            .Ok(resp) => {
+                assert resp.status == 200u16
+                assert resp.text()? == "ok"
+            }
+            .Err(_) => assert false
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "HttpTransportConfig.passthrough delegates open read close and execute_all including http" {
+    let cfg = aiconnect.HttpTransportConfig.passthrough()
+    assert !cfg.incremental_cleartext
+
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Test,
+        std.sys.Clock.Fixed,
+        http.LiteralLookup,
+        http.Client.Stub(.empty()),
+        aiconnect.HttpTransport(cfg),
+    } {
+        http.ClientStubCtrl.set_chunk_size(4u64)
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "hello-stream")
+
+        let opened = http.Client.open(http.ClientRequest.post("http://127.0.0.1:8080/v1/chat/completions"))?
+        let (status, _, handle) = http.OpenedResponse.into_parts(move opened)
+        assert status == 200u16
+        let (body, chunks) = read_all_client_chunks(move handle)?
+        assert body == "hello-stream"
+        assert chunks > 1u64
+
+        let batch = http.Client.execute_all([
+            http.ClientRequest.post("http://127.0.0.1:8080/v1/chat/completions"),
+            http.ClientRequest.post("https://api.example.com/v1/chat/completions"),
+        ], 2u64)
+        assert batch.len() == 2u64
+        match batch[0] {
+            .Ok(resp) => {
+                assert resp.status == 200u16
+                assert resp.text()? == "hello-stream"
+            }
+            .Err(_) => assert false
+        }
+        match batch[1] {
+            .Ok(resp) => {
+                assert resp.status == 200u16
+                assert resp.text()? == "hello-stream"
+            }
+            .Err(_) => assert false
+        }
+        assert http.ClientStubCtrl.request_count() == 3
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "HttpTransportConfig.local_gateway preset enables cleartext and delegates https to inner" {
+    let cfg = aiconnect.HttpTransportConfig.local_gateway()
+    assert cfg.allow_http
+    assert cfg.allow_private_ips
+    assert cfg.incremental_cleartext
+
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Test,
+        std.sys.Clock.Fixed,
+        http.LiteralLookup,
+        http.Client.Stub(.empty()),
+        aiconnect.HttpTransport(cfg),
+    } {
+        http.ClientStubCtrl.set_chunk_size(5u64)
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "tls-response")
+
+        let opened = http.Client.open(http.ClientRequest.post("https://api.example.com/v1/chat/completions"))?
+        let (status, _, handle) = http.OpenedResponse.into_parts(move opened)
+        assert status == 200u16
+        let (body, chunks) = read_all_client_chunks(move handle)?
+        assert body == "tls-response"
+        assert chunks > 1u64
+
+        let batch = http.Client.execute_all([
+            http.ClientRequest.post("https://api.example.com/v1/chat/completions"),
+        ], 1u64)
+        assert batch.len() == 1u64
+        match batch[0] {
+            .Ok(resp) => {
+                assert resp.status == 200u16
+                assert resp.text()? == "tls-response"
+            }
+            .Err(_) => assert false
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
