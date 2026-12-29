@@ -4,7 +4,7 @@
 >
 > Ship reliable LLM integrations without framework bloat or extra package grants: compile-time `@derive(std.JsonSchema)` output with automatic 1-shot diagnostic repair, real chunk-by-chunk cancelable streaming, multi-step tool loops with human-in-the-loop pause, semantic decision triage, and composable `service`/`layer` middleware (`Ai.Fallback`, `Ai.Log`, and 100% offline `Ai.Stub`).
 
-`Version: v0.7.2` · `Blood: 0.0.26` · `Deps: http only (zero extra grants)` · `Tests: 100% offline` · `License: MIT`
+`Version: v0.7.3` · `Blood: 0.0.26` · `Deps: http only (zero extra grants)` · `Tests: 100% offline` · `License: MIT`
 
 ---
 
@@ -56,7 +56,7 @@ Add `aiconnect` to your `package.blood`. **No additional `Grant` entries are nee
 ```blood
 Dep {
     name: "aiconnect"
-    source: .Git { url: "https://github.com/calionauta/aiconnect.blood.git", tag: "v0.7.2" }
+    source: .Git { url: "https://github.com/calionauta/aiconnect.blood.git", tag: "v0.7.3" }
 }
 ```
 
@@ -107,7 +107,7 @@ Quick reference for humans and coding agents:
 | `CircuitBreaker.new / share / release / allow / record_success / record_failure / reset / is_open` | Thread-safe linear `Closed`/`Open`/`HalfOpen` breaker | — | — |
 | `SharedCircuitBreaker.new / share / release / allow / record_success / record_failure / reset / is_open` | Shareable `Closed`/`Open`/`HalfOpen` breaker wrapping `Shared<Mutex<...>>` (implicitly linear in Blood 0.0.25; release via `defer`) | — | — |
 | `Ai.FallbackChain(backups, cfg)` | Ordered multi-model failover with per-target breakers and pre-first-token stream failover | `{ Ai, std.sys.Clock }` | `{ AiError }` |
-| `HttpTransport(config)` / `HttpTransportConfig.default / local_gateway / passthrough` | Blood 0.0.25-compat `http.Client` layer: zero-`fork` `http.HttpStream` for cleartext `http://`, inner `http.Client` delegation for `https://` or `passthrough()` | `{ http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }` | `{ http.ClientError }` |
+| `HttpTransport(config)` / `HttpTransportConfig.default / local_gateway / passthrough` | Blood 0.0.26-compat `http.Client` layer: zero-`fork` `http.HttpStream` for cleartext `http://`, inner `http.Client` delegation for `https://` or `passthrough()` | `{ http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }` | `{ http.ClientError }` |
 | `openai.encode_request_with_options(model, caps, req, opts)` | OpenAI encoder accepting `EncodeOptions { stream, omit_stream_options }` | — | — |
 | `normalize_tool_messages(msgs)` | Orphan tool-call repair & turn merging | — | — |
 | `ProviderProfile` / `AuthScheme` | Reusable gateway profile (`id`, `wire`, `base_url`, `api_key_envs`, `base_url_envs`, `requires_api_key`, `auth`, `default_headers`, `pricing_provider`, `effective_pricing_provider`, fluent `with_*` builders) & auth header scheme (`ProviderDefault`, `Bearer`, `XApiKey`, `XGoogApiKey`, `None`) | — | — |
@@ -208,7 +208,7 @@ let resp = aiconnect.generate_text(anthropic_model, req)?
 
 > **HTTP client layer note (empirical loopback probe, Blood 0.0.25):** Wire `http.Client.Live` or `http.Client.Reactor` for true incremental streaming — on a local Node SSE server emitting 3 chunks at `0 / 250 / 500ms` (`[DONE]` at `520ms`), `http.Client.Reactor` delivered `open` at `0–8ms` and chunks at `0–9 / 252–260 / 502–509 / 521–529ms` across `N = 16384, 512, 64` (both `chunked` and `Content-Length`). By contrast, `http.ClientFetch` buffered the full body inside `http.Client.open()` until EOF (`open` returned at `521–534ms` for every `N`). Keep `STREAM_READ_CHUNK_BYTES = 16_384` and avoid `http.ClientFetch` for live streaming.
 >
-> **Threaded-host compatibility layer (`aiconnect.HttpTransport`):** When running inside threaded Blood 0.0.25 hosts where `http.Client.Reactor` / `http.Client.Live` trigger false-positive `worker_violation` refusals (from `batch_dns` `fork`) and `http.Tls` is not `shareable`, wrap `http.ClientFetch` with `aiconnect.HttpTransport(cfg)`:
+> **Threaded-host compatibility layer (`aiconnect.HttpTransport`):** When running inside threaded Blood 0.0.26 hosts where `http.Client.Reactor` still triggers 1 `worker_violation` refusal (`http:http.bound_server_turn` at `server/server.blood:620:38`, `Ticker.on_tick`; down from 44 in Blood 0.0.25) and `http.Tls` (`tls_service.blood:95`) is not `shareable`, wrap `http.ClientFetch` with `aiconnect.HttpTransport(cfg)`:
 > - `HttpTransportConfig.default()` — fail-closed (HTTPS public only; fails fast with `http.RequestError.Insecure` on `http://` before dialing).
 > - `HttpTransportConfig.local_gateway()` — enables `allow_http: true, allow_private_ips: true, incremental_cleartext: true` for local/private SSE gateways (Ollama, llama.cpp, vLLM, `new-api`).
 > - `HttpTransportConfig.passthrough()` — instant kill-switch (`incremental_cleartext: false`) that delegates `open`, `read_body`, `close_body`, and `execute_all` straight to the inner `http.Client` with zero slots allocated.
