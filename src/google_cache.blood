@@ -48,14 +48,6 @@ priv fn cache_now_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1_000_000u64
 }
 
-priv fn cache_model_id(model: Model, req: GenerateRequest) -> str {
-    if !req.model_override.trim().is_empty() {
-        req.model_override.trim().clone()
-    } else {
-        model.model.trim().clone()
-    }
-}
-
 priv fn should_use_prefix_cache(cfg: GooglePrefixCacheConfig, model: Model, req: GenerateRequest) -> bool {
     cfg.enabled
         && model.provider == .Google
@@ -311,7 +303,7 @@ pub layer Ai.GooglePrefixCache(cfg: GooglePrefixCacheConfig): Ai needs { Ai, htt
         if !should_use_prefix_cache(cfg, model, req) {
             return Ai.generate(model, req)?
         }
-        let model_id = cache_model_id(model, req)
+        let model_id = resolve_model_id(model, req)
         let key = build_prefix_cache_key(Model.effective_base_url(model), model_id, req.system, req.tools)
         let .Some(cache_name) = resolve_prefix_cache_name(store, cfg, model, req, key, model_id) else {
             return Ai.generate(model, req)?
@@ -333,7 +325,7 @@ pub layer Ai.GooglePrefixCache(cfg: GooglePrefixCacheConfig): Ai needs { Ai, htt
         if !should_use_prefix_cache(cfg, model, req) {
             return Ai.open_stream(model, req)?
         }
-        let model_id = cache_model_id(model, req)
+        let model_id = resolve_model_id(model, req)
         let key = build_prefix_cache_key(Model.effective_base_url(model), model_id, req.system, req.tools)
         let .Some(cache_name) = resolve_prefix_cache_name(store, cfg, model, req, key, model_id) else {
             return Ai.open_stream(model, req)?
