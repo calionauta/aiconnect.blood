@@ -1264,13 +1264,13 @@ test "Ai.Fallback and Ai.Log emit structured fields on success and failure for u
         assert logs.len() == 2
         assert logs[0].level == .Info
         assert logs[0].msg == "aiconnect.stream.open"
-        assert log_field(logs[0], "provider") == .Some("openai")
-        assert log_field(logs[0], "model") == .Some("gpt-4o-mini")
+        assert log_field(logs[0], "provider") == .Some("google")
+        assert log_field(logs[0], "model") == .Some("gemini-2.5-flash")
         assert log_field(logs[0], "used_fallback") == .Some("true")
         assert logs[1].level == .Info
         assert logs[1].msg == "aiconnect.stream.done"
-        assert log_field(logs[1], "provider") == .Some("openai")
-        assert log_field(logs[1], "model") == .Some("gpt-4o-mini")
+        assert log_field(logs[1], "provider") == .Some("google")
+        assert log_field(logs[1], "model") == .Some("gemini-2.5-flash")
         assert log_field(logs[1], "used_fallback") == .Some("true")
     }
 

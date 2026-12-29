@@ -64,13 +64,7 @@ pub fn stream_text(
                 }
             }
             .UsageUpdate(u) => {
-                if u.input_tokens > 0 { usage.input_tokens = u.input_tokens }
-                if u.output_tokens > 0 { usage.output_tokens = u.output_tokens }
-                let sum = usage.input_tokens + usage.output_tokens
-                usage.total_tokens = if u.total_tokens > sum { u.total_tokens } else { sum }
-                if u.reasoning_tokens > 0 { usage.reasoning_tokens = u.reasoning_tokens }
-                if u.cache_read_tokens > 0 { usage.cache_read_tokens = u.cache_read_tokens }
-                if u.cache_write_tokens > 0 { usage.cache_write_tokens = u.cache_write_tokens }
+                usage = merge_usage_value(usage, u)
             }
             .Done(fr) => {
                 if finish == .Unknown && fr != .Unknown { finish = fr }
@@ -90,6 +84,11 @@ pub fn stream_text(
 
     let used_fallback = StreamHandle.used_fallback(handle)
     let ttft_ms = StreamHandle.ttft_ms(handle)
+    let resolved_provider = StreamHandle.resolved_provider(handle)
+    let resolved_model = StreamHandle.resolved_model(handle)
+    let request_id = StreamHandle.request_id(handle)
+    let service_tier = StreamHandle.service_tier(handle)
+    let cost = StreamHandle.cost(handle)
     let calls: Vec<ToolCall> = []
     for j in 0..indexed_calls.len() {
         let tc = indexed_calls[j].1.clone()
@@ -112,9 +111,12 @@ pub fn stream_text(
         tool_calls: calls,
         response_messages: [resp_msg],
         usage,
+        cost,
+        request_id,
+        service_tier,
         finish_reason: finish,
-        model: model_id,
-        provider: ProviderKind.as_str(model.provider),
+        model: if !resolved_model.is_empty() { resolved_model } else { model_id },
+        provider: if !resolved_provider.is_empty() { resolved_provider } else { Model.effective_provider_id(model) },
         used_fallback,
         attempts: 1,
         steps: 1,
@@ -189,6 +191,7 @@ pub fn generate_object<T: std.Json + std.JsonSchema>(
             let out_resp = move repaired
             out_resp.attempts = resp.attempts + out_resp.attempts
             out_resp.usage = Usage.add(resp.usage, out_resp.usage)
+            out_resp.cost = Cost.merge(resp.cost, out_resp.cost)
             out_resp.steps = 2
             out_resp.used_fallback = resp.used_fallback || out_resp.used_fallback
             (move obj, move out_resp)
@@ -220,6 +223,8 @@ pub fn run_tools(
     }
     let current = move req
     let total_usage = Usage {}
+    let total_cost: Option<Cost> = .None
+    let has_cost_step = false
     let total_attempts: u64 = 0
     let accumulated_msgs: Vec<Message> = []
     let used_fallback = false
@@ -229,6 +234,12 @@ pub fn run_tools(
         step += 1u64
         let resp = Ai.generate(model, current)?
         total_usage = Usage.add(total_usage, resp.usage)
+        if !has_cost_step {
+            total_cost = resp.cost.clone()
+            has_cost_step = true
+        } else {
+            total_cost = Cost.merge(total_cost, resp.cost)
+        }
         total_attempts += resp.attempts
         if resp.used_fallback { used_fallback = true }
 
@@ -242,6 +253,7 @@ pub fn run_tools(
         if resp.tool_calls.is_empty() || resp.finish_reason != .ToolCalls {
             let out = move resp
             out.usage = total_usage
+            out.cost = total_cost
             out.attempts = total_attempts
             out.steps = step
             out.used_fallback = used_fallback
@@ -278,6 +290,9 @@ pub fn run_tools(
                         response_messages: move accumulated_msgs,
                         paused_reason: reason,
                         usage: total_usage,
+                        cost: total_cost,
+                        request_id: resp.request_id.clone(),
+                        service_tier: resp.service_tier.clone(),
                         finish_reason: .Paused,
                         model: resp.model.clone(),
                         provider: resp.provider.clone(),
@@ -594,10 +609,11 @@ priv fn call_decision_counted(
         _ => ProviderKind.OpenAI
     }
     let timeouts = aiconnect.transport.TimeoutConfig { timeout_ms: cfg.timeout_ms }
-    let (raw_body, attempts) = match aiconnect.transport.post_json_with_retry_counted(
+    let (raw_body, attempts, resp_meta) = match aiconnect.transport.post_json_with_retry_meta(
         url,
         body,
         provider_hint,
+        .ProviderDefault,
         cfg.api_key,
         [],
         timeouts,
@@ -612,6 +628,9 @@ priv fn call_decision_counted(
         .Ok(res) => {
             let out = move res
             out.attempts = attempts
+            let (req_id, cost) = resolve_response_meta(out.request_id, out.cost, resp_meta)
+            out.request_id = req_id
+            out.cost = cost
             .Ok(move out)
         }
         .Err(err) => .Err((err, attempts))

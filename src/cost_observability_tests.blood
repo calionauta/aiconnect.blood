@@ -1,0 +1,1225 @@
+namespace aiconnect.tests
+
+priv struct ObsState {
+    records: Vec<aiconnect.CallRecord>,
+}
+
+priv service ObsCaptureCtrl {
+    fn count() -> u64;
+    fn records() -> Vec<aiconnect.CallRecord>;
+}
+
+priv fn obs_state_new() -> std.sync.Shared<std.sync.Mutex<ObsState>> {
+    std.sync.Shared.new_mutex<ObsState>(ObsState { records: [] })
+}
+
+priv fn obs_state_shutdown(move st: std.sync.Shared<std.sync.Mutex<ObsState>>) {
+    std.sync.Shared.release_mutex<ObsState>(move st)
+}
+
+priv layer ObsCapture: aiconnect.AiObserver, ObsCaptureCtrl {
+    let st: std.sync.Shared<std.sync.Mutex<ObsState>> = obs_state_new()
+    defer obs_state_shutdown(move st)
+
+    fn on_call(record: aiconnect.CallRecord) {
+        std.sync.Shared.with_mutex<ObsState, ()>(st, |mut s: ObsState| {
+            s.records.push(record.clone())
+        })
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<ObsState, u64>(st, |mut s: ObsState| -> u64 {
+            s.records.len()
+        })
+    }
+
+    fn records() -> Vec<aiconnect.CallRecord> {
+        std.sync.Shared.with_mutex<ObsState, Vec<aiconnect.CallRecord>>(st, |mut s: ObsState| -> Vec<aiconnect.CallRecord> {
+            let out: Vec<aiconnect.CallRecord> = []
+            for i in 0..s.records.len() {
+                out.push(s.records[i].clone())
+            }
+            out
+        })
+    }
+}
+
+priv fn test_openai_model() -> aiconnect.Model fails { aiconnect.AiError } {
+    aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-test").build()?
+}
+
+priv fn test_google_model() -> aiconnect.Model fails { aiconnect.AiError } {
+    aiconnect.Model.new(.Google, "gemini-2.5-flash").with_api_key("g-test").build()?
+}
+
+priv fn test_anthropic_model() -> aiconnect.Model fails { aiconnect.AiError } {
+    aiconnect.Model.new(.Anthropic, "claude-sonnet-4").with_api_key("ant-test").build()?
+}
+
+priv fn ok_openai_json(cost_snippet: str) -> str {
+    let prefix = r#"{"id":"req-1","model":"gpt-4o-mini","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15"#
+    "${prefix}${cost_snippet}}}"
+}
+
+priv fn sse_join(frames: [str]) -> str {
+    let b = std.text.Builder.new()
+    for i in 0..frames.len() {
+        b.push_str(frames[i])
+        b.push_str("\n\n")
+    }
+    b.finish()
+}
+
+priv fn sample_models_dev_json() -> str {
+    r#"{
+        "opencode-go": {
+            "id": "opencode-go",
+            "env": ["OPENCODE_API_KEY"],
+            "npm": "@ai-sdk/openai-compatible",
+            "api": "https://opencode.ai/zen/go/v1",
+            "models": {
+                "glm-5": {
+                    "id": "glm-5",
+                    "cost": {"input": 2.0, "output": 8.0}
+                },
+                "no-cost": {
+                    "id": "no-cost"
+                }
+            }
+        },
+        "openai": {
+            "id": "openai",
+            "env": ["OPENAI_API_KEY"],
+            "npm": "@ai-sdk/openai",
+            "api": "https://api.openai.com/v1",
+            "models": {
+                "gpt-tiered": {
+                    "id": "gpt-tiered",
+                    "cost": {
+                        "input": 2.0,
+                        "output": 10.0,
+                        "cache_read": 0.5,
+                        "context_over_200k": {
+                            "input": 4.0,
+                            "output": 15.0,
+                            "cache_read": null
+                        }
+                    }
+                },
+                "gpt-multi-tier": {
+                    "id": "gpt-multi-tier",
+                    "cost": {
+                        "input": 1.0,
+                        "output": 2.0,
+                        "tiers": [
+                            {"tier": {"size": 100000}, "input": 3.0, "output": 6.0},
+                            {"threshold_tokens": 200000, "input": 5.0, "output": 10.0}
+                        ]
+                    }
+                },
+                "shared-model": {
+                    "id": "shared-model",
+                    "cost": {"input": 1.0, "output": 2.0}
+                },
+                "solo-model": {
+                    "id": "solo-model",
+                    "cost": {"input": 3.0, "output": 4.0}
+                },
+                "canon-target": {
+                    "id": "canon-target",
+                    "cost": {"input": 7.0, "output": 14.0}
+                }
+            }
+        },
+        "anthropic": {
+            "id": "anthropic",
+            "env": ["ANTHROPIC_API_KEY"],
+            "npm": "@ai-sdk/anthropic",
+            "api": "https://api.anthropic.com/v1",
+            "models": {
+                "shared-model": {
+                    "id": "shared-model",
+                    "cost": {"input": 9.0, "output": 18.0}
+                },
+                "claude-x": {
+                    "id": "claude-x",
+                    "cost": {"input": 3.0, "output": 15.0}
+                }
+            }
+        },
+        "vendor-alias": {
+            "id": "vendor-alias",
+            "env": ["VENDOR_API_KEY"],
+            "api": "https://vendor.example/v1",
+            "models": {
+                "wrapped-model": {
+                    "id": "wrapped-model",
+                    "canonical_model_id": "openai/canon-target"
+                }
+            }
+        }
+    }"#
+}
+
+priv fn make_tool_call_resp(
+    call_id: str,
+    cost: Option<aiconnect.Cost>,
+    request_id: str,
+    service_tier: str,
+) -> aiconnect.GenerateResponse {
+    let tc = aiconnect.ToolCall {
+        id: call_id.clone(),
+        name: "lookup",
+        arguments_json: r#"{"query":"hi"}"#,
+    }
+    aiconnect.GenerateResponse {
+        tool_calls: [tc.clone()],
+        response_messages: [aiconnect.build_assistant_message("", "", [tc])],
+        usage: aiconnect.Usage { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        cost: cost.clone(),
+        request_id: request_id.clone(),
+        service_tier: service_tier.clone(),
+        finish_reason: .ToolCalls,
+        model: "gpt-4o-mini",
+        provider: "openai",
+    }
+}
+
+priv fn make_text_resp(
+    text: str,
+    cost: Option<aiconnect.Cost>,
+    request_id: str = "",
+) -> aiconnect.GenerateResponse {
+    aiconnect.GenerateResponse {
+        text: text.clone(),
+        response_messages: [aiconnect.Message.assistant(text)],
+        usage: aiconnect.Usage { input_tokens: 12, output_tokens: 6, total_tokens: 18 },
+        cost: cost.clone(),
+        request_id: request_id.clone(),
+        finish_reason: .Stop,
+        model: "gpt-4o-mini",
+        provider: "openai",
+    }
+}
+
+test "Model.from_profile resolves ordered env vars, default_headers, and effective_provider_id" {
+    let profile = aiconnect.ProviderProfile {
+        id: "my-gw",
+        wire: .Compat,
+        base_url: "https://fallback.example/v1",
+        api_key_envs: ["GW_KEY_PRIMARY", "GW_KEY_SECONDARY"],
+        base_url_envs: ["GW_URL_PRIMARY", "GW_URL_SECONDARY"],
+        auth: .Bearer,
+        default_headers: [("x-tenant", "acme")],
+    }
+    let env = std.sys.EnvMap.from([
+        ("GW_KEY_SECONDARY", "gw-secret"),
+        ("GW_URL_PRIMARY", "https://gw.example/v1"),
+        ("GW_URL_SECONDARY", "https://ignored.example/v1"),
+    ])?
+    let model = provide { std.sys.Env.Fixed(move env) } {
+        aiconnect.Model.from_profile(profile, "custom-model")?
+    }
+    assert aiconnect.Model.effective_provider_id(model) == "my-gw"
+
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([SeqReply { status: 200, body: ok_openai_json("") }]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let resp = aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("ping"))?
+        assert resp.provider == "my-gw"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].url == "https://gw.example/v1/chat/completions"
+        assert sent[0].headers.get("authorization") == .Some("Bearer gw-secret")
+        assert sent[0].headers.get("x-tenant") == .Some("acme")
+        let req_json = parse_req_json(sent[0])
+        assert json_get(req_json, "model").as_str() == .Some("custom-model")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "Model.from_profile_with_key and from_profile enforce MissingConfig with zero HTTP I/O" {
+    let profile = aiconnect.ProviderProfile {
+        id: "strict-gw",
+        wire: .Compat,
+        base_url: "https://gw.example/v1",
+        api_key_envs: ["MISSING_GW_KEY"],
+        requires_api_key: true,
+        auth: .Bearer,
+    }
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Env.Fixed(std.sys.EnvMap.from([])?),
+    } {
+        assert (try aiconnect.Model.from_profile_with_key(profile, "   ", "k")) is .Err(.MissingConfig { .. })
+        assert (try aiconnect.Model.from_profile_with_key(profile, "m", "   ")) is .Err(.MissingConfig { .. })
+        assert (try aiconnect.Model.from_profile(profile, "m")) is .Err(.MissingConfig { .. })
+
+        let no_auth = profile.clone().with_auth(.None)
+        let ok_no_auth = aiconnect.Model.from_profile_with_key(no_auth, "m", "")?
+        assert ok_no_auth.auth == .None
+        assert http.ClientStubCtrl.requests().len() == 0
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "AuthScheme overrides Anthropic, Google, and None auth headers while keeping anthropic-version" {
+    let ant_body = r#"{"id":"msg_1","model":"claude-sonnet-4","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":5,"output_tokens":3}}"#
+    let gem_body = r#"{"responseId":"r1","candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3,"totalTokenCount":8}}"#
+
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: ant_body.clone() },
+            SeqReply { status: 200, body: gem_body },
+            SeqReply { status: 200, body: ant_body },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let ant_bearer = test_anthropic_model()?.with_auth(.Bearer)
+        let _ = aiconnect.generate_text(ant_bearer, aiconnect.GenerateRequest.prompt("a"))?
+
+        let gem_bearer = test_google_model()?.with_auth(.Bearer)
+        let _ = aiconnect.generate_text(gem_bearer, aiconnect.GenerateRequest.prompt("b"))?
+
+        let ant_none_profile = aiconnect.ProviderProfile {
+            id: "ant-proxy",
+            wire: .Anthropic,
+            base_url: "https://proxy.example",
+            requires_api_key: false,
+            auth: .None,
+        }
+        let ant_none = aiconnect.Model.from_profile_with_key(ant_none_profile, "claude-sonnet-4", "")?
+        let _ = aiconnect.generate_text(ant_none, aiconnect.GenerateRequest.prompt("c"))?
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3
+        assert sent[0].headers.get("authorization") == .Some("Bearer ant-test")
+        assert sent[0].headers.get("x-api-key") is .None
+        assert sent[0].headers.get("anthropic-version") == .Some(aiconnect.anthropic.ANTHROPIC_VERSION)
+
+        assert sent[1].headers.get("authorization") == .Some("Bearer g-test")
+        assert sent[1].headers.get("x-goog-api-key") is .None
+
+        assert sent[2].headers.get("authorization") is .None
+        assert sent[2].headers.get("x-api-key") is .None
+        assert sent[2].headers.get("anthropic-version") == .Some(aiconnect.anthropic.ANTHROPIC_VERSION)
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "PriceCatalog.provider_profile derives opencode-go and wires end-to-end through generate_text" {
+    let catalog = aiconnect.PriceCatalog.from_models_dev_json(sample_models_dev_json())?
+    let profile = match aiconnect.PriceCatalog.provider_profile(catalog, "opencode-go") {
+        .Some(p) => p
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert profile.wire == .Compat
+    assert profile.requires_api_key
+    let model = aiconnect.Model.from_profile_with_key(profile, "glm-5", "oc-key")?.with_auth(.Bearer)
+
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([SeqReply { status: 200, body: r#"{"id":"req-oc","model":"glm-5","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"# }]),
+        std.sys.Clock.Fixed,
+        aiconnect.Pricing.Static(catalog),
+        aiconnect.Ai.Live,
+        aiconnect.Ai.Cost,
+    } {
+        let resp = aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("hello"))?
+        assert resp.provider == "opencode-go"
+        // 10 * 2.0 + 5 * 8.0 = 60 per MTok => 60_000 nano-USD
+        assert resp.cost == .Some(aiconnect.Cost.estimated(60_000u64))
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].url == "https://opencode.ai/zen/go/v1/chat/completions"
+        assert sent[0].headers.get("authorization") == .Some("Bearer oc-key")
+        let req_json = parse_req_json(sent[0])
+        assert json_get(req_json, "model").as_str() == .Some("glm-5")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "OpenRouter unary and streaming capture cost, upstream list cost, byok, cache_write, request_id, and service_tier" {
+    let unary = r#"{"id":"gen-or-u","service_tier":"priority","model":"openai/gpt-4o-mini","choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150,"prompt_tokens_details":{"cache_write_tokens":12},"cost":0.0025,"cost_details":{"upstream_inference_cost":0.004},"is_byok":true}}"#
+    let sse = sse_join([
+        r#"data: {"id":"gen-or-s","service_tier":"flex","choices":[{"delta":{"content":"hi"}}]}"#,
+        r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":20,"total_tokens":100,"prompt_tokens_details":{"cache_write_tokens":8},"cost":0.00125,"cost_details":{"upstream_inference_cost":0.003},"is_byok":true}}"#,
+        "data: [DONE]",
+    ])
+
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: unary },
+            SeqReply { status: 200, body: sse, headers: [("content-type", "text/event-stream")] },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let model = aiconnect.Model.new(.OpenRouter, "openai/gpt-4o-mini").with_api_key("or-key").build()?
+        let u = aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("u"))?
+        assert u.request_id == "gen-or-u"
+        assert u.service_tier == "priority"
+        assert u.usage.cache_write_tokens == 12u64
+        assert u.cost == .Some(aiconnect.Cost.reported(2_500_000u64, .Some(4_000_000u64), "byok"))
+
+        let s = aiconnect.stream_text(model, aiconnect.GenerateRequest.prompt("s"), |_| true)?
+        assert s.request_id == "gen-or-s"
+        assert s.service_tier == "flex"
+        assert s.usage.cache_write_tokens == 8u64
+        assert s.cost == .Some(aiconnect.Cost.reported(1_250_000u64, .Some(3_000_000u64), "byok"))
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "OpenAI compat unary and streaming capture zero reported cost with opencode list_cost and allowance fallback" {
+    let u_list = ok_openai_json(r#","cost":0,"opencode":{"billing_source":"go","list_cost":0.012}"#)
+    let u_allow = ok_openai_json(r#","cost":0,"opencode":{"billing_source":"go","allowance":0.0055}"#)
+    let sse = sse_join([
+        r#"data: {"id":"s-zero","choices":[{"delta":{"content":"ok"}}]}"#,
+        r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"cost":0,"opencode":{"billing_source":"go","list_cost":0.009}}}"#,
+        "data: [DONE]",
+    ])
+
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: u_list },
+            SeqReply { status: 200, body: u_allow },
+            SeqReply { status: 200, body: sse, headers: [("content-type", "text/event-stream")] },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let model = test_openai_model()?
+        let r1 = aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("1"))?
+        assert r1.cost == .Some(aiconnect.Cost {
+            nano_usd: 0u64,
+            list_nano_usd: .Some(12_000_000u64),
+            source: .Reported,
+            billing_source: "go",
+        })
+
+        let r2 = aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("2"))?
+        assert r2.cost == .Some(aiconnect.Cost {
+            nano_usd: 0u64,
+            list_nano_usd: .Some(5_500_000u64),
+            source: .Reported,
+            billing_source: "go",
+        })
+
+        let rs = aiconnect.stream_text(model, aiconnect.GenerateRequest.prompt("3"), |_| true)?
+        assert rs.text == "ok"
+        assert rs.cost == .Some(aiconnect.Cost {
+            nano_usd: 0u64,
+            list_nano_usd: .Some(9_000_000u64),
+            source: .Reported,
+            billing_source: "go",
+        })
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "Anthropic unary and streaming capture zero reported cost, ephemeral 5m/1h cache writes, request_id, and service_tier" {
+    let unary = r#"{"id":"msg_ant_u","service_tier":"standard","model":"claude-sonnet-4","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":20,"output_tokens":10,"cache_read_input_tokens":5,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":30,"ephemeral_1h_input_tokens":40},"cost":0,"opencode":{"billing_source":"go","list_cost":0.007}}}"#
+    let sse = sse_join([
+        r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_ant_s","service_tier":"standard","usage":{"input_tokens":20,"output_tokens":1,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":30,"ephemeral_1h_input_tokens":40},"cost":0,"opencode":{"list_cost":0.008}}}}"#,
+        r#"event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+        r#"event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15,"cost":0,"opencode":{"billing_source":"go"}}}"#,
+        r#"event: message_stop
+data: {"type":"message_stop"}"#,
+    ])
+
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: unary },
+            SeqReply { status: 200, body: sse, headers: [("content-type", "text/event-stream")] },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let model = test_anthropic_model()?
+        let u = aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("u"))?
+        assert u.request_id == "msg_ant_u"
+        assert u.service_tier == "standard"
+        assert u.usage.cache_write_5m_tokens == 30u64
+        assert u.usage.cache_write_1h_tokens == 40u64
+        assert u.usage.cache_write_tokens == 70u64
+        assert u.cost == .Some(aiconnect.Cost {
+            nano_usd: 0u64,
+            list_nano_usd: .Some(7_000_000u64),
+            source: .Reported,
+            billing_source: "go",
+        })
+
+        let s = aiconnect.stream_text(model, aiconnect.GenerateRequest.prompt("s"), |_| true)?
+        assert s.request_id == "msg_ant_s"
+        assert s.service_tier == "standard"
+        assert s.usage.input_tokens == 20u64
+        assert s.usage.output_tokens == 15u64
+        assert s.usage.total_tokens == 35u64
+        assert s.usage.cache_write_5m_tokens == 30u64
+        assert s.usage.cache_write_1h_tokens == 40u64
+        assert s.usage.cache_write_tokens == 70u64
+        assert s.cost == .Some(aiconnect.Cost {
+            nano_usd: 0u64,
+            list_nano_usd: .Some(8_000_000u64),
+            source: .Reported,
+            billing_source: "go",
+        })
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "Google Gemini unary and streaming capture responseId, zero reported cost, and opencode billing metadata" {
+    let unary = r#"{"responseId":"resp-gem-u","candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":25,"totalTokenCount":125,"thoughtsTokenCount":10,"cost":0,"opencode":{"billing_source":"go","list_cost":0.003}}}"#
+    let sse = sse_join([
+        r#"data: {"responseId":"resp-gem-s","candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#,
+        r#"data: {"candidates":[{"finishReason":"STOP","content":{"parts":[]}}],"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":0,"totalTokenCount":0,"cost":0,"opencode":{"billing_source":"go","allowance":0.002}}}"#,
+    ])
+
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: unary },
+            SeqReply { status: 200, body: sse, headers: [("content-type", "text/event-stream")] },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let model = test_google_model()?
+        let u = aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("u"))?
+        assert u.request_id == "resp-gem-u"
+        assert u.usage.reasoning_tokens == 10u64
+        assert u.cost == .Some(aiconnect.Cost {
+            nano_usd: 0u64,
+            list_nano_usd: .Some(3_000_000u64),
+            source: .Reported,
+            billing_source: "go",
+        })
+
+        let s = aiconnect.stream_text(model, aiconnect.GenerateRequest.prompt("s"), |_| true)?
+        assert s.text == "hi"
+        assert s.request_id == "resp-gem-s"
+        assert s.cost == .Some(aiconnect.Cost {
+            nano_usd: 0u64,
+            list_nano_usd: .Some(2_000_000u64),
+            source: .Reported,
+            billing_source: "go",
+        })
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "gateway headers resolve cost and request_id priority with body zero cost winning over header" {
+    let no_id_body = r#"{"model":"gpt-4o-mini","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#
+    let zero_body = ok_openai_json(r#","cost":0.0"#)
+    let sse_no_cost = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let sse_zero = sse_join([
+        r#"data: {"id":"sse-id","choices":[{"delta":{"content":"b"}}]}"#,
+        r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"cost":0}}"#,
+        "data: [DONE]",
+    ])
+
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply {
+                status: 200,
+                body: no_id_body.clone(),
+                headers: [
+                    ("x-litellm-response-cost", "0.0042"),
+                    ("x-litellm-response-cost-original", "0.0099"),
+                    ("anthropic-request-id", "ant-hdr-1"),
+                    ("x-oneapi-request-id", "one-hdr-1"),
+                ],
+            },
+            SeqReply {
+                status: 200,
+                body: no_id_body,
+                headers: [
+                    ("x-litellm-response-cost-original", "1.5e-4"),
+                    ("x-request-id", "xr-1"),
+                    ("request-id", "r-2"),
+                ],
+            },
+            SeqReply {
+                status: 200,
+                body: zero_body,
+                headers: [("x-litellm-response-cost", "0.50"), ("x-request-id", "hdr-ignored")],
+            },
+            SeqReply {
+                status: 200,
+                body: sse_no_cost,
+                headers: [
+                    ("content-type", "text/event-stream"),
+                    ("x-litellm-response-cost", "0.003"),
+                    ("request-id", "hdr-req-s"),
+                ],
+            },
+            SeqReply {
+                status: 200,
+                body: sse_zero,
+                headers: [
+                    ("content-type", "text/event-stream"),
+                    ("x-litellm-response-cost", "0.50"),
+                    ("x-request-id", "hdr-win"),
+                ],
+            },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let model = test_openai_model()?
+        let r1 = aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("1"))?
+        assert r1.cost == .Some(aiconnect.Cost.reported(4_200_000u64))
+        assert r1.request_id == "ant-hdr-1"
+
+        let r2 = aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("2"))?
+        assert r2.cost == .Some(aiconnect.Cost.reported(150_000u64))
+        assert r2.request_id == "xr-1"
+
+        let r3 = aiconnect.generate_text(model, aiconnect.GenerateRequest.prompt("3"))?
+        assert r3.cost == .Some(aiconnect.Cost.reported(0u64))
+        assert r3.request_id == "req-1"
+
+        let s1 = aiconnect.stream_text(model, aiconnect.GenerateRequest.prompt("4"), |_| true)?
+        assert s1.cost == .Some(aiconnect.Cost.reported(3_000_000u64))
+        assert s1.request_id == "hdr-req-s"
+
+        let s2 = aiconnect.stream_text(model, aiconnect.GenerateRequest.prompt("5"), |_| true)?
+        assert s2.cost == .Some(aiconnect.Cost.reported(0u64))
+        assert s2.request_id == "hdr-win"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "PriceCatalog.from_models_dev_json rejects malformed root JSON and selects context tiers strictly above threshold" {
+    assert (try aiconnect.PriceCatalog.from_models_dev_json("{bad")) is .Err(.InvalidResponse { .. })
+    assert (try aiconnect.PriceCatalog.from_models_dev_json("[1,2,3]")) is .Err(.InvalidResponse { .. })
+
+    let catalog = aiconnect.PriceCatalog.from_models_dev_json(sample_models_dev_json())?
+    assert aiconnect.PriceCatalog.lookup(catalog, "opencode-go", "no-cost") is .None
+
+    let at_200k = aiconnect.Usage { input_tokens: 200_000, cache_read_tokens: 100_000, output_tokens: 100 }
+    // Base: 100_000*2 + 100_000*0.5 + 100*10 = 251_000 -> 251_000_000 nano-USD
+    assert aiconnect.PriceCatalog.estimate(catalog, .OpenAI, "openai", "gpt-tiered", at_200k)
+        == .Some(aiconnect.Cost.estimated(251_000_000u64))
+
+    let over_200k = aiconnect.Usage { input_tokens: 200_001, cache_read_tokens: 100_000, output_tokens: 100 }
+    // Tier (>200k, null cache_read inherits 0.5): 100_001*4 + 100_000*0.5 + 100*15 = 451_504 -> 451_504_000
+    assert aiconnect.PriceCatalog.estimate(catalog, .OpenAI, "openai", "gpt-tiered", over_200k)
+        == .Some(aiconnect.Cost.estimated(451_504_000u64))
+
+    let at_100k = aiconnect.Usage { input_tokens: 100_000, output_tokens: 0 }
+    assert aiconnect.PriceCatalog.estimate(catalog, .OpenAI, "openai", "gpt-multi-tier", at_100k)
+        == .Some(aiconnect.Cost.estimated(100_000_000u64))
+    let over_100k = aiconnect.Usage { input_tokens: 100_001, output_tokens: 0 }
+    assert aiconnect.PriceCatalog.estimate(catalog, .OpenAI, "openai", "gpt-multi-tier", over_100k)
+        == .Some(aiconnect.Cost.estimated(300_003_000u64))
+    let over_200k_multi = aiconnect.Usage { input_tokens: 200_001, output_tokens: 0 }
+    assert aiconnect.PriceCatalog.estimate(catalog, .OpenAI, "openai", "gpt-multi-tier", over_200k_multi)
+        == .Some(aiconnect.Cost.estimated(1_000_005_000u64))
+}
+
+test "provider billing formulas handle OpenAI, Anthropic 5m/1h tiers, Google thoughts, and Ollama explicit-only" {
+    let base_catalog = aiconnect.PriceCatalog.from_entries([
+        ("openai", "oa-std", aiconnect.ModelPrice { input_per_mtok: 10.0, output_per_mtok: 20.0, cache_read_per_mtok: .Some(2.0) }),
+        ("openai", "oa-reason", aiconnect.ModelPrice { input_per_mtok: 10.0, output_per_mtok: 20.0, reasoning_per_mtok: .Some(50.0), cache_read_per_mtok: .Some(2.0) }),
+        ("openai", "llama3", aiconnect.ModelPrice { input_per_mtok: 1.0, output_per_mtok: 2.0 }),
+        ("anthropic", "ant-fb", aiconnect.ModelPrice {
+            input_per_mtok: 4.0,
+            output_per_mtok: 20.0,
+            cache_read_per_mtok: .Some(1.0),
+            tiers: [aiconnect.ContextPriceTier { threshold_tokens: 200_000, input_per_mtok: 8.0, output_per_mtok: 40.0, cache_read_per_mtok: .Some(2.0) }],
+        }),
+        ("anthropic", "ant-exp", aiconnect.ModelPrice {
+            input_per_mtok: 4.0,
+            output_per_mtok: 20.0,
+            cache_read_per_mtok: .Some(1.0),
+            cache_write_per_mtok: .Some(6.0),
+            cache_write_1h_per_mtok: .Some(10.0),
+        }),
+        ("google", "gem-t", aiconnect.ModelPrice { input_per_mtok: 10.0, output_per_mtok: 20.0, cache_read_per_mtok: .Some(2.0) }),
+    ])
+    let ollama_catalog = base_catalog.clone().with_override("ollama", "llama3", aiconnect.ModelPrice { input_per_mtok: 0.5, output_per_mtok: 1.0 })
+
+    let oa_usage = aiconnect.Usage { input_tokens: 1_000, cache_read_tokens: 400, output_tokens: 500, reasoning_tokens: 200 }
+    let ant_usage = aiconnect.Usage { input_tokens: 1_000, cache_read_tokens: 500, cache_write_tokens: 300, cache_write_5m_tokens: 100, cache_write_1h_tokens: 200, output_tokens: 400 }
+    let ant_200k = aiconnect.Usage { input_tokens: 100_000, cache_read_tokens: 100_000, cache_write_tokens: 0, output_tokens: 10 }
+    let ant_200k1 = aiconnect.Usage { input_tokens: 100_000, cache_read_tokens: 100_000, cache_write_tokens: 1, output_tokens: 10 }
+    let gem_usage = aiconnect.Usage { input_tokens: 1_000, cache_read_tokens: 200, output_tokens: 300, reasoning_tokens: 150 }
+    let ol_usage = aiconnect.Usage { input_tokens: 1_000, output_tokens: 500 }
+
+    let m_oa_std = aiconnect.Model.new(.OpenAI, "oa-std").with_api_key("k").build()?
+    let m_oa_r = aiconnect.Model.new(.OpenAI, "oa-reason").with_api_key("k").build()?
+    let m_ant_fb = aiconnect.Model.new(.Anthropic, "ant-fb").with_api_key("k").build()?
+    let m_ant_ex = aiconnect.Model.new(.Anthropic, "ant-exp").with_api_key("k").build()?
+    let m_gem = aiconnect.Model.new(.Google, "gem-t").with_api_key("k").build()?
+    let m_ol = aiconnect.Model.new(.Ollama, "llama3").build()?
+
+    provide {
+        aiconnect.Pricing.Static(base_catalog),
+        aiconnect.Ai.Stub([
+            .Response(aiconnect.GenerateResponse { usage: oa_usage, model: "oa-std", provider: "openai" }),
+            .Response(aiconnect.GenerateResponse { usage: oa_usage, model: "oa-reason", provider: "openai" }),
+            .Response(aiconnect.GenerateResponse { usage: ant_usage, model: "ant-fb", provider: "anthropic" }),
+            .Response(aiconnect.GenerateResponse { usage: ant_usage, model: "ant-exp", provider: "anthropic" }),
+            .Response(aiconnect.GenerateResponse { usage: ant_200k, model: "ant-fb", provider: "anthropic" }),
+            .Response(aiconnect.GenerateResponse { usage: ant_200k1, model: "ant-fb", provider: "anthropic" }),
+            .Response(aiconnect.GenerateResponse { usage: gem_usage, model: "gem-t", provider: "google" }),
+            .Response(aiconnect.GenerateResponse { usage: ol_usage, model: "llama3", provider: "ollama" }),
+        ]),
+        aiconnect.Ai.Cost,
+    } {
+        let req = aiconnect.GenerateRequest.prompt("p")
+        // OpenAI no reasoning rate: 600*10 + 400*2 + 500*20 = 16_800
+        assert aiconnect.generate_text(m_oa_std, req)?.cost == .Some(aiconnect.Cost.estimated(16_800_000u64))
+        // OpenAI split reasoning rate: 600*10 + 400*2 + 300*20 + 200*50 = 22_800
+        assert aiconnect.generate_text(m_oa_r, req)?.cost == .Some(aiconnect.Cost.estimated(22_800_000u64))
+        // Anthropic fallback 5m=1.25x (5), 1h=2x (8): 1000*4 + 500*1 + 100*5 + 200*8 + 400*20 = 14_600
+        assert aiconnect.generate_text(m_ant_fb, req)?.cost == .Some(aiconnect.Cost.estimated(14_600_000u64))
+        // Anthropic explicit 5m=6, 1h=10: 1000*4 + 500*1 + 100*6 + 200*10 + 400*20 = 15_100
+        assert aiconnect.generate_text(m_ant_ex, req)?.cost == .Some(aiconnect.Cost.estimated(15_100_000u64))
+        // Anthropic prompt_total includes cache: 200_000 stays base (500_200_000), 200_001 triggers tier (1_000_408_000)
+        assert aiconnect.generate_text(m_ant_fb, req)?.cost == .Some(aiconnect.Cost.estimated(500_200_000u64))
+        assert aiconnect.generate_text(m_ant_fb, req)?.cost == .Some(aiconnect.Cost.estimated(1_000_408_000u64))
+        // Google adds thoughtsTokenCount: 800*10 + 200*2 + 300*20 + 150*20 = 17_400
+        assert aiconnect.generate_text(m_gem, req)?.cost == .Some(aiconnect.Cost.estimated(17_400_000u64))
+        // Ollama without explicit ollama/llama3 entry returns None even though openai/llama3 exists
+        assert aiconnect.generate_text(m_ol, req)?.cost is .None
+    }
+
+    provide {
+        aiconnect.Pricing.Static(ollama_catalog),
+        aiconnect.Ai.Stub([.Response(aiconnect.GenerateResponse { usage: ol_usage, model: "llama3", provider: "ollama" })]),
+        aiconnect.Ai.Cost,
+    } {
+        assert aiconnect.generate_text(m_ol, aiconnect.GenerateRequest.prompt("p"))?.cost
+            == .Some(aiconnect.Cost.estimated(1_000_000u64))
+    }
+}
+
+test "PriceCatalog lookup enforces override precedence, alias cycle safety, nested slugs, canonical ids, and Compat-only cross-provider" {
+    let cat = aiconnect.PriceCatalog.from_models_dev_json(sample_models_dev_json())?
+        .with_override("openai", "solo-model", aiconnect.ModelPrice { input_per_mtok: 11.0, output_per_mtok: 22.0 })
+        .with_alias("loop-a", "loop-b")
+        .with_alias("loop-b", "loop-a")
+        .with_alias("my-alias", "openai/canon-target")
+
+    let one_tok = aiconnect.Usage { input_tokens: 1_000_000, output_tokens: 0 }
+    // Override wins over catalog entry
+    assert aiconnect.PriceCatalog.estimate(cat, .OpenAI, "openai", "solo-model", one_tok)
+        == .Some(aiconnect.Cost.estimated(11_000_000_000u64))
+    // Alias cycle terminates cleanly returning None
+    assert aiconnect.PriceCatalog.lookup(cat, "openai", "loop-a") is .None
+    // Alias resolves target
+    assert aiconnect.PriceCatalog.estimate(cat, .Compat, "compat", "my-alias", one_tok)
+        == .Some(aiconnect.Cost.estimated(7_000_000_000u64))
+    // Nested slug sub_provider/model
+    assert aiconnect.PriceCatalog.estimate(cat, .OpenRouter, "openrouter", "anthropic/claude-x", one_tok)
+        == .Some(aiconnect.Cost.estimated(3_000_000_000u64))
+    // canonical_model_id mapping
+    assert aiconnect.PriceCatalog.estimate(cat, .Compat, "vendor-alias", "wrapped-model", one_tok)
+        == .Some(aiconnect.Cost.estimated(7_000_000_000u64))
+    // Compat unique match succeeds, wrong explicit provider fails, ambiguous shared-model fails
+    assert aiconnect.PriceCatalog.estimate(cat, .Compat, "compat", "solo-model", one_tok)
+        == .Some(aiconnect.Cost.estimated(11_000_000_000u64))
+    assert aiconnect.PriceCatalog.lookup(cat, "google", "solo-model") is .None
+    assert aiconnect.PriceCatalog.lookup(cat, "compat", "shared-model") is .None
+}
+
+test "Pricing.ModelsDev fetches lazily, sends If-None-Match for 304, fails open with cooldown, and retains overlays" {
+    let v1 = r#"{"openai":{"api":"https://api.openai.com/v1","env":["OPENAI_API_KEY"],"models":{"m1":{"cost":{"input":1.0,"output":2.0}}}}}"#
+    let v2 = r#"{"openai":{"api":"https://api.openai.com/v1","env":["OPENAI_API_KEY"],"models":{"m1":{"cost":{"input":5.0,"output":10.0}}}}}"#
+    let cfg = aiconnect.ModelsDevConfig {
+        url: "https://models.dev.test/api.json",
+        ttl_ms: 10_000,
+        retry_cooldown_ms: 3_000,
+        aliases: [("fast", "openai/m1")],
+        overrides: [("openai", "pinned", aiconnect.ModelPrice { input_per_mtok: 9.0, output_per_mtok: 18.0 })],
+    }
+    let u = aiconnect.Usage { input_tokens: 1_000_000, output_tokens: 0 }
+
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: v1, headers: [("etag", "\"v1\"")] },
+            SeqReply { status: 304, body: "" },
+            SeqReply { status: 500, body: "boom" },
+            SeqReply { status: 200, body: v2, headers: [("etag", "\"v2\"")] },
+        ]),
+        aiconnect.Pricing.ModelsDev(cfg),
+    } {
+        std.sys.Clock.TestControl.reset()
+        assert http.ClientStubCtrl.requests().len() == 0
+
+        // First lookup fetches v1
+        assert aiconnect.Pricing.estimate(.OpenAI, "openai", "fast", u) == .Some(aiconnect.Cost.estimated(1_000_000_000u64))
+        assert http.ClientStubCtrl.requests().len() == 1
+
+        // Within TTL: cache hit
+        std.sys.Clock.TestControl.advance(std.time.millis(9_999))
+        assert aiconnect.Pricing.estimate(.OpenAI, "openai", "m1", u) == .Some(aiconnect.Cost.estimated(1_000_000_000u64))
+        assert http.ClientStubCtrl.requests().len() == 1
+
+        // At TTL: sends If-None-Match, gets 304, retains v1 and refreshes timestamp
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        assert aiconnect.Pricing.estimate(.OpenAI, "openai", "m1", u) == .Some(aiconnect.Cost.estimated(1_000_000_000u64))
+        assert http.ClientStubCtrl.requests().len() == 2
+        assert http.ClientStubCtrl.requests()[1].headers.get("if-none-match") == .Some("\"v1\"")
+
+        // Fresh after 304
+        std.sys.Clock.TestControl.advance(std.time.millis(5_000))
+        assert aiconnect.Pricing.estimate(.OpenAI, "openai", "m1", u) == .Some(aiconnect.Cost.estimated(1_000_000_000u64))
+        assert http.ClientStubCtrl.requests().len() == 2
+
+        // Fail-open on 500 retains v1
+        std.sys.Clock.TestControl.advance(std.time.millis(5_000))
+        assert aiconnect.Pricing.estimate(.OpenAI, "openai", "m1", u) == .Some(aiconnect.Cost.estimated(1_000_000_000u64))
+        assert http.ClientStubCtrl.requests().len() == 3
+
+        // Cooldown suppresses immediate retry
+        std.sys.Clock.TestControl.advance(std.time.millis(2_999))
+        assert aiconnect.Pricing.estimate(.OpenAI, "openai", "m1", u) == .Some(aiconnect.Cost.estimated(1_000_000_000u64))
+        assert http.ClientStubCtrl.requests().len() == 3
+
+        // After cooldown: fetches v2 and preserves alias + override
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        assert aiconnect.Pricing.estimate(.OpenAI, "openai", "fast", u) == .Some(aiconnect.Cost.estimated(5_000_000_000u64))
+        assert aiconnect.Pricing.estimate(.OpenAI, "openai", "pinned", u) == .Some(aiconnect.Cost.estimated(9_000_000_000u64))
+        assert http.ClientStubCtrl.requests().len() == 4
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "Ai.Cost preserves reported zero cost with list_nano_usd on unary and streaming calls" {
+    let cat = aiconnect.PriceCatalog.from_entries([
+        ("openai", "gpt-4o-mini", aiconnect.ModelPrice { input_per_mtok: 100.0, output_per_mtok: 200.0 }),
+    ])
+    let model = test_openai_model()?
+    let req = aiconnect.GenerateRequest.prompt("p")
+
+    provide {
+        aiconnect.Pricing.Static(cat),
+        aiconnect.Ai.Stub([
+            .Response(make_text_resp("u0", .Some(aiconnect.Cost.reported(0u64, .Some(5_000_000u64), "go")))),
+            .Stream([
+                .TextDelta("s0"),
+                .UsageUpdate(aiconnect.Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    total_tokens: 15,
+                    reported_cost_nano_usd: .Some(0u64),
+                    reported_list_cost_nano_usd: .Some(4_000_000u64),
+                }),
+                .Done(.Stop),
+            ]),
+            .Response(make_text_resp("ue", .None)),
+            .Stream([
+                .TextDelta("se"),
+                .UsageUpdate(aiconnect.Usage { input_tokens: 10, output_tokens: 5, total_tokens: 15 }),
+                .Done(.Stop),
+            ]),
+        ]),
+        aiconnect.Ai.Cost,
+    } {
+        assert aiconnect.generate_text(model, req)?.cost
+            == .Some(aiconnect.Cost.reported(0u64, .Some(5_000_000u64), "go"))
+        assert aiconnect.stream_text(model, req, |_| true)?.cost
+            == .Some(aiconnect.Cost.reported(0u64, .Some(4_000_000u64), ""))
+        // Unreported calls are estimated: 12*100 + 6*200 = 2_400_000; 10*100 + 5*200 = 2_000_000
+        assert aiconnect.generate_text(model, req)?.cost == .Some(aiconnect.Cost.estimated(2_400_000u64))
+        assert aiconnect.stream_text(model, req, |_| true)?.cost == .Some(aiconnect.Cost.estimated(2_000_000u64))
+    }
+}
+
+test "Ai.FallbackChain stream failover with Ai.Cost and Ai.Observe prices and observes the backup model" {
+    let cat = aiconnect.PriceCatalog.from_entries([
+        ("openai", "gpt-4o-mini", aiconnect.ModelPrice { input_per_mtok: 100.0, output_per_mtok: 200.0 }),
+        ("google", "gemini-2.5-flash", aiconnect.ModelPrice { input_per_mtok: 1.0, output_per_mtok: 2.0 }),
+    ])
+    let primary = test_openai_model()?.with_max_retries(0)
+    let backup = test_google_model()?.with_max_retries(0)
+    let gem_sse = sse_join([
+        r#"data: {"responseId":"fb-gem-1","candidates":[{"content":{"parts":[{"text":"backup"}]}}]}"#,
+        r#"data: {"candidates":[{"finishReason":"STOP","content":{"parts":[]}}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":500,"totalTokenCount":1500}}"#,
+    ])
+
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 503, body: r#"{"error":{"message":"down"}}"# },
+            SeqReply { status: 200, body: gem_sse, headers: [("content-type", "text/event-stream")] },
+        ]),
+        aiconnect.Pricing.Static(cat),
+        ObsCapture,
+        aiconnect.Ai.Live,
+        aiconnect.Ai.FallbackChain([backup], aiconnect.CircuitBreakerConfig {}),
+        aiconnect.Ai.Cost,
+        aiconnect.Ai.Observe,
+    } {
+        std.sys.Clock.TestControl.reset()
+        let resp = aiconnect.stream_text(primary, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
+        // Backup cost: 1000*1 + 500*2 = 2_000_000 (not primary's 200_000_000)
+        assert resp.provider == "google"
+        assert resp.model == "gemini-2.5-flash"
+        assert resp.used_fallback
+        assert resp.cost == .Some(aiconnect.Cost.estimated(2_000_000u64))
+
+        let recs = ObsCaptureCtrl.records()
+        assert recs.len() == 1
+        assert recs[0].provider == "google"
+        assert recs[0].model == "gemini-2.5-flash"
+        assert recs[0].used_fallback
+        assert recs[0].stream
+        assert recs[0].request_id == "fb-gem-1"
+        assert recs[0].cost == resp.cost
+        assert recs[0].error is .None
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "Ai.Observe fires once on unary ok/err, stream ok, mid-stream BodyErr, and early cancel with accumulated cost" {
+    let model = test_openai_model()?
+    let req = aiconnect.GenerateRequest.prompt("hi")
+
+    provide {
+        std.sys.Clock.Test,
+        ObsCapture,
+        aiconnect.Ai.Stub([
+            .Response(make_text_resp("ok", .Some(aiconnect.Cost.reported(500u64, .None, "go")), "req-u")),
+            .Err(.ContextOverflow { message: "too big", raw: "" }),
+            .Stream([
+                .TextDelta("a"),
+                .UsageUpdate(aiconnect.Usage { input_tokens: 4, output_tokens: 2, total_tokens: 6, reported_cost_nano_usd: .Some(300u64) }),
+                .Done(.Stop),
+            ]),
+            .Stream([
+                .TextDelta("first"),
+                .UsageUpdate(aiconnect.Usage { input_tokens: 8, output_tokens: 1, total_tokens: 9, reported_cost_nano_usd: .Some(700u64) }),
+                .TextDelta("second"),
+                .Done(.Stop),
+            ]),
+        ]),
+        aiconnect.Ai.Observe,
+    } {
+        std.sys.Clock.TestControl.reset()
+        let _ = aiconnect.generate_text(model, req)?
+        assert (try aiconnect.generate_text(model, req)) is .Err(.ContextOverflow { .. })
+        let _ = aiconnect.stream_text(model, req, |_| true)?
+        let cancelled = aiconnect.stream_text(model, req, |ev| {
+            !(ev is .UsageUpdate(_))
+        })?
+        assert cancelled.text == "first"
+
+        let recs = ObsCaptureCtrl.records()
+        assert recs.len() == 4
+        assert !recs[0].stream
+        assert recs[0].error is .None
+        assert recs[0].request_id == "req-u"
+        assert recs[0].cost == .Some(aiconnect.Cost.reported(500u64, .None, "go"))
+
+        assert !recs[1].stream
+        assert recs[1].error.is_some()
+
+        assert recs[2].stream
+        assert recs[2].finish_reason == .Stop
+        assert recs[2].error is .None
+        assert recs[2].cost == .Some(aiconnect.Cost.reported(300u64))
+
+        assert recs[3].stream
+        assert recs[3].error is .None
+        assert recs[3].usage.input_tokens == 8u64
+        assert recs[3].cost == .Some(aiconnect.Cost.reported(700u64))
+    }
+
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(
+            http.ClientStubConfig.empty().with_route(http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/v1/chat/completions" },
+                reply: .BodyErr {
+                    status: 200,
+                    prefix: std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n"),
+                    kind: .BodyRead { detail: "reset" },
+                },
+            }),
+        ),
+        ObsCapture,
+        aiconnect.Ai.Live,
+        aiconnect.Ai.Observe,
+    } {
+        std.sys.Clock.TestControl.reset()
+        assert (try aiconnect.stream_text(model, req, |_| true)) is .Err(.Transport { kind: "body_read", .. })
+        let recs = ObsCaptureCtrl.records()
+        assert recs.len() == 1
+        assert recs[0].stream
+        assert recs[0].error.is_some()
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "multi-step Cost.merge merges Reported, mixed, Estimated, Partial, and None across generate_object repair and run_tools Pause" {
+    let model = test_openai_model()?
+    let req = aiconnect.GenerateRequest.prompt("card")
+
+    provide {
+        std.sys.Clock.Test,
+        ObsCapture,
+        aiconnect.Ai.Stub([
+            .Response(make_text_resp("not json", .Some(aiconnect.Cost.reported(100u64, .Some(300u64), "go")))),
+            .Response(make_text_resp(r#"{"title":"T","question":"Q"}"#, .Some(aiconnect.Cost.reported(200u64, .None, "byok")))),
+            .Response(make_text_resp("not json", .Some(aiconnect.Cost.estimated(100u64)))),
+            .Response(make_text_resp(r#"{"title":"T","question":"Q"}"#, .Some(aiconnect.Cost.estimated(250u64)))),
+            .Response(make_text_resp("not json", .Some(aiconnect.Cost.reported(100u64, .Some(300u64), "go")))),
+            .Response(make_text_resp(r#"{"title":"T","question":"Q"}"#, .Some(aiconnect.Cost.estimated(250u64)))),
+            .Response(make_text_resp("not json", .Some(aiconnect.Cost.reported(100u64, .None, "go")))),
+            .Response(make_text_resp(r#"{"title":"T","question":"Q"}"#, .None)),
+            .Response(make_text_resp("not json", .None)),
+            .Response(make_text_resp(r#"{"title":"T","question":"Q"}"#, .None)),
+        ]),
+        aiconnect.Ai.Observe,
+    } {
+        let (_, r_mix) = aiconnect.generate_object<StrictCard>(model, req.clone())?
+        assert r_mix.cost == .Some(aiconnect.Cost.reported(300u64, .Some(500u64), "mixed"))
+
+        let (_, r_est) = aiconnect.generate_object<StrictCard>(model, req.clone())?
+        assert r_est.cost == .Some(aiconnect.Cost.estimated(350u64))
+
+        let (_, r_rep_est) = aiconnect.generate_object<StrictCard>(model, req.clone())?
+        assert r_rep_est.cost == .Some(aiconnect.Cost {
+            nano_usd: 350u64,
+            list_nano_usd: .Some(550u64),
+            source: .Estimated,
+            billing_source: "go",
+        })
+
+        let (_, r_part) = aiconnect.generate_object<StrictCard>(model, req.clone())?
+        assert r_part.cost == .Some(aiconnect.Cost { nano_usd: 100u64, list_nano_usd: .None, source: .Partial, billing_source: "go" })
+
+        let (_, r_none) = aiconnect.generate_object<StrictCard>(model, req)?
+        assert r_none.cost is .None
+        assert ObsCaptureCtrl.count() == 10
+    }
+
+    provide {
+        std.sys.Clock.Test,
+        ObsCapture,
+        aiconnect.Ai.Stub([
+            .Response(make_tool_call_resp("c1", .Some(aiconnect.Cost.reported(50u64, .None, "go")), "r1", "std")),
+            .Response(make_text_resp("done", .Some(aiconnect.Cost.reported(75u64, .None, "go")))),
+            .Response(make_tool_call_resp("c2", .None, "r2", "std")),
+            .Response(make_text_resp("done", .Some(aiconnect.Cost.estimated(80u64)))),
+            .Response(make_tool_call_resp("c3", .Some(aiconnect.Cost.reported(10u64, .None, "go")), "r3", "std")),
+            .Response(make_tool_call_resp("c4", .Some(aiconnect.Cost.reported(20u64, .None, "byok")), "r4", "priority")),
+        ]),
+        aiconnect.Ai.Observe,
+    } {
+        let t_req = aiconnect.GenerateRequest.prompt("go").with_tools([aiconnect.ToolDef.of<LookupArgs>("lookup", "Lookup")])
+        let t1 = aiconnect.run_tools(model, t_req.clone(), 4, |_| .Output("ok"))?
+        assert t1.cost == .Some(aiconnect.Cost.reported(125u64, .None, "go"))
+
+        let t2 = aiconnect.run_tools(model, t_req.clone(), 4, |_| .Output("ok"))?
+        assert t2.cost == .Some(aiconnect.Cost { nano_usd: 80u64, list_nano_usd: .None, source: .Partial, billing_source: "" })
+
+        let paused = aiconnect.run_tools(model, t_req, 4, |tc| {
+            if tc.id == "c4" { .Pause { reason: "confirm" } } else { .Output("ok") }
+        })?
+        assert paused.finish_reason == .Paused
+        assert paused.cost == .Some(aiconnect.Cost.reported(30u64, .None, "mixed"))
+        assert paused.request_id == "r4"
+        assert paused.service_tier == "priority"
+        assert ObsCaptureCtrl.count() == 6
+    }
+}
+
+test "Ai.Log emits cost_nano_usd, cost_source, list_cost_nano_usd, and request_id on generate and stream.done" {
+    let model = test_openai_model()?
+    let req = aiconnect.GenerateRequest.prompt("hi")
+
+    provide {
+        std.sys.Clock.Fixed,
+        LogCapture,
+        aiconnect.Ai.Stub([
+            .Response(make_text_resp("u", .Some(aiconnect.Cost.reported(1_500u64, .Some(4_000u64), "go")), "req-log-u")),
+            .Response(make_text_resp("s", .Some(aiconnect.Cost.reported(0u64, .Some(3_000u64), "go")), "req-log-s")),
+        ]),
+        aiconnect.Ai.Log,
+    } {
+        let _ = aiconnect.generate_text(model, req)?
+        let _ = aiconnect.stream_text(model, req, |_| true)?
+
+        let logs = LogCaptureCtrl.entries()
+        assert logs.len() == 3
+        assert logs[0].msg == "aiconnect.generate"
+        assert log_field(logs[0], "cost_nano_usd") == .Some("1500")
+        assert log_field(logs[0], "cost_source") == .Some("reported")
+        assert log_field(logs[0], "list_cost_nano_usd") == .Some("4000")
+        assert log_field(logs[0], "request_id") == .Some("req-log-u")
+
+        assert logs[1].msg == "aiconnect.stream.open"
+        assert log_field(logs[1], "provider") == .Some("openai")
+        assert log_field(logs[1], "model") == .Some("gpt-4o-mini")
+
+        assert logs[2].msg == "aiconnect.stream.done"
+        assert log_field(logs[2], "cost_nano_usd") == .Some("0")
+        assert log_field(logs[2], "cost_source") == .Some("reported")
+        assert log_field(logs[2], "list_cost_nano_usd") == .Some("3000")
+        assert log_field(logs[2], "request_id") == .Some("req-log-s")
+    }
+}
+
+test "decide captures usage, cost, and request_id across protocols with header fallback and PriceCatalog.estimate_decision" {
+    let qs: Vec<aiconnect.DecisionQuestion> = [aiconnect.DecisionQuestion { key: "urgent", text: "Is it urgent?" }]
+    let oa_body = r#"{"id":"dec-oa-1","model":"gpt-4o-mini","choices":[{"message":{"role":"assistant","content":"{\"answers\":{\"urgent\":0.8}}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"cost":0.001}}"#
+    let gem_body = r#"{"responseId":"dec-gem-1","model":"gemini-decision-2","answers":{"urgent":0.7},"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":10,"totalTokenCount":60,"thoughtsTokenCount":15}}"#
+    let s1_body = r#"{"id":"dec-s1-1","model":"jev-latest","answers":{"urgent":0.6},"usage":{"input_tokens":30,"output_tokens":5}}"#
+    let sj_body = r#"{"model":"clf-1","answers":{"urgent":0.5},"usage":{"input_tokens":20,"output_tokens":4}}"#
+    let cat = aiconnect.PriceCatalog.from_entries([
+        ("google", "gemini-decision-2", aiconnect.ModelPrice { input_per_mtok: 2.0, output_per_mtok: 4.0 }),
+        ("openai", "gpt-4o-mini", aiconnect.ModelPrice { input_per_mtok: 10.0, output_per_mtok: 20.0 }),
+    ])
+
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: oa_body },
+            SeqReply { status: 200, body: gem_body },
+            SeqReply {
+                status: 200,
+                body: s1_body,
+                headers: [("x-litellm-response-cost", "0.0011"), ("x-oneapi-request-id", "one-ignored")],
+            },
+            SeqReply {
+                status: 200,
+                body: sj_body,
+                headers: [("x-litellm-response-cost", "0.0022"), ("x-oneapi-request-id", "one-d-2")],
+            },
+        ]),
+    } {
+        let oa = aiconnect.decide(aiconnect.DecisionConfig { protocol: .OpenAIJson, base_url: "https://oa.test/v1", api_key: "k" }, .None, "{}", qs)?
+        assert oa.request_id == "dec-oa-1"
+        assert oa.usage.total_tokens == 120u64
+        assert oa.cost == .Some(aiconnect.Cost.reported(1_000_000u64))
+        assert aiconnect.PriceCatalog.estimate_decision(cat, oa) == .Some(aiconnect.Cost.reported(1_000_000u64))
+
+        let gem = aiconnect.decide(aiconnect.DecisionConfig { protocol: .GeminiDecisions, base_url: "https://g.test/v1beta", api_key: "k" }, .None, "{}", qs)?
+        assert gem.request_id == "dec-gem-1"
+        assert gem.usage.reasoning_tokens == 15u64
+        assert gem.cost is .None
+        // Google adds thoughtsTokenCount: 50*2 + (10+15)*4 = 200 -> 200_000 nano-USD
+        assert aiconnect.PriceCatalog.estimate_decision(cat, gem) == .Some(aiconnect.Cost.estimated(200_000u64))
+
+        let s1 = aiconnect.decide(aiconnect.DecisionConfig { protocol: .SystemOne, base_url: "https://s1.test/v1", api_key: "k" }, .None, "{}", qs)?
+        assert s1.request_id == "dec-s1-1"
+        assert s1.usage.input_tokens == 30u64
+        assert s1.cost == .Some(aiconnect.Cost.reported(1_100_000u64))
+
+        let sj = aiconnect.decide(aiconnect.DecisionConfig { protocol: .SimpleJev, base_url: "https://sj.test/v1", api_key: "k" }, .None, "{}", qs)?
+        assert sj.request_id == "one-d-2"
+        assert sj.cost == .Some(aiconnect.Cost.reported(2_200_000u64))
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "Ai.Cost.generate uses backup wire formula on unary cross-wire fallback and preserves stub reported zero" {
+    let cat = aiconnect.PriceCatalog.from_entries([
+        ("openai", "gpt-4o-mini", aiconnect.ModelPrice { input_per_mtok: 100.0, output_per_mtok: 200.0 }),
+        ("google", "gemini-2.5-flash", aiconnect.ModelPrice { input_per_mtok: 10.0, output_per_mtok: 20.0, cache_read_per_mtok: .Some(2.0) }),
+        ("anthropic", "claude-sonnet-4", aiconnect.ModelPrice { input_per_mtok: 4.0, output_per_mtok: 20.0, cache_read_per_mtok: .Some(1.0), cache_write_per_mtok: .Some(5.0) }),
+    ])
+    let primary = test_openai_model()?
+    let gem_backup = test_google_model()?
+    let ant_backup = test_anthropic_model()?
+    let req = aiconnect.GenerateRequest.prompt("hello")
+    let retryable_503 = aiconnect.StubReply.Err(.Http {
+        status: 503,
+        provider: "openai",
+        message: "down",
+        retryable: true,
+        retry_after_ms: .None,
+    })
+
+    // 1. OpenAI primary -> Google backup: thoughtsTokenCount (reasoning_tokens) must be added, not ignored.
+    provide {
+        aiconnect.Pricing.Static(cat),
+        aiconnect.Ai.Stub([
+            retryable_503.clone(),
+            .Response(aiconnect.GenerateResponse {
+                usage: aiconnect.Usage { input_tokens: 1_000, cache_read_tokens: 200, output_tokens: 300, reasoning_tokens: 150 },
+                model: "gemini-2.5-flash",
+                provider: "google",
+            }),
+        ]),
+        aiconnect.Ai.Fallback(gem_backup),
+        aiconnect.Ai.Cost,
+    } {
+        let resp = aiconnect.generate_text(primary, req)?
+        assert resp.used_fallback
+        assert resp.provider == "google"
+        // Google: 800*10 + 200*2 + 300*20 + 150*20 = 17_400 -> 17_400_000 (OpenAI bug gives 14_400_000)
+        assert resp.cost == .Some(aiconnect.Cost.estimated(17_400_000u64))
+    }
+
+    // 2. OpenAI primary -> Anthropic backup: input_tokens excludes cache_read/cache_write.
+    provide {
+        aiconnect.Pricing.Static(cat),
+        aiconnect.Ai.Stub([
+            retryable_503,
+            .Response(aiconnect.GenerateResponse {
+                usage: aiconnect.Usage { input_tokens: 1_000, cache_read_tokens: 500, cache_write_tokens: 200, output_tokens: 400 },
+                model: "claude-sonnet-4",
+                provider: "anthropic",
+            }),
+        ]),
+        aiconnect.Ai.Fallback(ant_backup),
+        aiconnect.Ai.Cost,
+    } {
+        let resp = aiconnect.generate_text(primary, req)?
+        assert resp.used_fallback
+        assert resp.provider == "anthropic"
+        // Anthropic: 1000*4 + 500*1 + 200*5 + 400*20 = 13_500 -> 13_500_000 (OpenAI bug gives 11_500_000)
+        assert resp.cost == .Some(aiconnect.Cost.estimated(13_500_000u64))
+    }
+
+    // 3. Ai.Stub .Stream reply via generate_text carries reported_cost_nano_usd: .Some(0) with cost: .None.
+    provide {
+        aiconnect.Pricing.Static(cat),
+        aiconnect.Ai.Stub([
+            .Stream([
+                .TextDelta("hi"),
+                .UsageUpdate(aiconnect.Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    total_tokens: 15,
+                    reported_cost_nano_usd: .Some(0u64),
+                    reported_list_cost_nano_usd: .Some(4_000u64),
+                }),
+                .Done(.Stop),
+            ]),
+        ]),
+        aiconnect.Ai.Cost,
+    } {
+        let resp = aiconnect.generate_text(primary, req)?
+        assert resp.usage.reported_cost_nano_usd == .Some(0u64)
+        assert resp.cost is .None
+    }
+}

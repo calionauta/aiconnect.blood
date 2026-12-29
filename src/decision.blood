@@ -188,8 +188,14 @@ pub fn decode_response(
     questions: Vec<aiconnect.DecisionQuestion>,
     fallback_model: str,
 ) -> Result<aiconnect.DecisionResult, aiconnect.AiError> {
+    let usage = aiconnect.Usage {}
+    let cost: Option<aiconnect.Cost> = .None
+    let request_id = ""
     let payload = if protocol == .OpenAIJson {
         let resp = aiconnect.openai.decode_response(raw_body, fallback_model, "openai-json")?
+        usage = resp.usage
+        cost = resp.cost
+        request_id = resp.request_id
         aiconnect.json.extract_json_payload(resp.text)
     } else {
         raw_body.clone()
@@ -200,6 +206,12 @@ pub fn decode_response(
             message: "invalid decision json at offset ${bad.at}",
             raw: raw_body.clone(),
         })
+    }
+    if protocol != .OpenAIJson {
+        request_id = extract_decision_request_id(val)
+        let (u, c) = extract_decision_usage_and_cost(val)
+        usage = u
+        cost = c
     }
     let model = aiconnect.json.get_str(val, "model") ?? fallback_model.clone()
     let probs: Map<str, f64> = match val.get_view("answers") {
@@ -214,11 +226,63 @@ pub fn decode_response(
     }
     .Ok(aiconnect.DecisionResult {
         probabilities: probs,
+        usage,
+        cost,
+        request_id,
         model,
         protocol: aiconnect.DecisionProtocol.as_str(protocol),
         used_fallback: false,
         attempts: 1,
     })
+}
+
+priv fn extract_decision_request_id(val: std.json.Value) -> str {
+    if aiconnect.json.get_str(val, "id") is .Some(id) {
+        if !id.is_empty() { return id }
+    }
+    aiconnect.json.get_str(val, "responseId") ?? ""
+}
+
+priv fn extract_decision_usage_and_cost(val: std.json.Value) -> (aiconnect.Usage, Option<aiconnect.Cost>) {
+    if val.get_view("usage") is .Some(u) {
+        if u.is_object() { return decode_decision_usage(u) }
+    }
+    if val.get_view("usageMetadata") is .Some(um) {
+        if um.is_object() { return decode_decision_usage(um) }
+    }
+    (aiconnect.Usage {}, .None)
+}
+
+priv fn decode_decision_usage(u: std.json.Value) -> (aiconnect.Usage, Option<aiconnect.Cost>) {
+    let inp = aiconnect.json.get_u64(u, "prompt_tokens")
+        ?? aiconnect.json.get_u64(u, "input_tokens")
+        ?? aiconnect.json.get_u64(u, "promptTokenCount")
+        ?? 0u64
+    let out = aiconnect.json.get_u64(u, "completion_tokens")
+        ?? aiconnect.json.get_u64(u, "output_tokens")
+        ?? aiconnect.json.get_u64(u, "candidatesTokenCount")
+        ?? 0u64
+    let tot = aiconnect.json.get_u64(u, "total_tokens")
+        ?? aiconnect.json.get_u64(u, "totalTokenCount")
+        ?? (inp + out)
+    let reasoning = aiconnect.json.get_u64(u, "thoughtsTokenCount") ?? 0u64
+    let cache_read = aiconnect.json.get_u64(u, "cachedContentTokenCount")
+        ?? aiconnect.json.get_u64(u, "cache_read_input_tokens")
+        ?? 0u64
+    let cache_write = aiconnect.json.get_u64(u, "cache_creation_input_tokens") ?? 0u64
+    let (cost_nano, list_nano, billing_source) = aiconnect.json.extract_wire_cost(u)
+    let usage = aiconnect.Usage {
+        input_tokens: inp,
+        output_tokens: out,
+        total_tokens: tot,
+        reasoning_tokens: reasoning,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        reported_cost_nano_usd: cost_nano,
+        reported_list_cost_nano_usd: list_nano,
+    }
+    let cost = aiconnect.json.build_reported_cost(cost_nano, list_nano, billing_source, .None)
+    (usage, cost)
 }
 
 priv fn read_probs_map(
