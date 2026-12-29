@@ -165,7 +165,7 @@ pub fn generate_object<T: std.Json + std.JsonSchema>(
         reasoning_effort: req.reasoning_effort.clone(),
         prompt_caching: req.prompt_caching,
         prompt_cache_key: req.prompt_cache_key.clone(),
-        prompt_caching_system_only: req.prompt_caching_system_only,
+        prompt_caching_system_only: if req.prompt_caching { false } else { req.prompt_caching_system_only },
         prompt_cache_ttl: req.prompt_cache_ttl.clone(),
         prompt_cache_retention: req.prompt_cache_retention.clone(),
         cached_content: req.cached_content.clone(),
@@ -327,19 +327,35 @@ pub fn decide_with_breaker(
     state_json: str,
     questions: Vec<DecisionQuestion>,
 ) -> DecisionResult needs { http.Client, std.sys.Clock } fails { AiError } {
+    decide_with_breakers(breaker, .None, primary, fallback, state_json, questions)?
+}
+
+/// Run semantic decision triage with independent circuit breakers for both primary and fallback
+/// endpoints. Fails fast with `AiError.ProviderUnavailable` (zero HTTP calls) when both are open.
+/// Takes ownership of `fallback_breaker` (pass `.None` or `.Some(CircuitBreaker.share(fb))`) and releases it on exit.
+pub fn decide_with_breakers(
+    primary_breaker: CircuitBreaker,
+    move fallback_breaker: Option<CircuitBreaker>,
+    primary: DecisionConfig,
+    fallback: Option<DecisionConfig>,
+    state_json: str,
+    questions: Vec<DecisionQuestion>,
+) -> DecisionResult needs { http.Client, std.sys.Clock } fails { AiError } {
+    defer match move fallback_breaker {
+        .Some(fb_cb) => CircuitBreaker.release(move fb_cb)
+        .None => ()
+    }
     let now_ms = std.sys.Clock.now() / 1_000_000u64
-    if !breaker.allow(now_ms) {
+    if !primary_breaker.allow(now_ms) {
         match fallback {
-            .Some(fb) => {
-                match call_decision_counted(fb, state_json, questions) {
-                    .Ok(res) => {
-                        let out = move res
-                        out.used_fallback = true
-                        return move out
-                    }
-                    .Err((fb_err, _)) => fail fb_err
-                }
-            }
+            .Some(fb) => return call_decision_fallback_guarded(
+                fallback_breaker,
+                fb,
+                state_json,
+                questions,
+                0u64,
+                .None,
+            )?,
             .None => fail AiError.ProviderUnavailable {
                 message: "circuit breaker open for decision primary '${primary.model}'",
             }
@@ -347,29 +363,78 @@ pub fn decide_with_breaker(
     }
     match call_decision_counted(primary, state_json, questions) {
         .Ok(res) => {
-            breaker.record_success()
+            primary_breaker.record_success()
             move res
         }
         .Err((primary_err, primary_attempts)) => {
             if AiError.is_fallback_eligible(primary_err) {
-                breaker.record_failure(std.sys.Clock.now() / 1_000_000u64)
+                primary_breaker.record_failure(std.sys.Clock.now() / 1_000_000u64)
             } else {
-                breaker.release_probe()
+                primary_breaker.release_probe()
             }
             if fallback is .Some(fb) {
                 if is_decision_fallback_eligible(primary_err, primary.fallback_on_decode_error) {
-                    match call_decision_counted(fb, state_json, questions) {
-                        .Ok(res) => {
-                            let out = move res
-                            out.used_fallback = true
-                            out.attempts = primary_attempts + out.attempts
-                            return move out
-                        }
-                        .Err((fb_err, _)) => fail combine_decision_errors(primary_err, move fb_err)
-                    }
+                    return call_decision_fallback_guarded(
+                        fallback_breaker,
+                        fb,
+                        state_json,
+                        questions,
+                        primary_attempts,
+                        .Some(primary_err),
+                    )?
                 }
             }
             fail primary_err
+        }
+    }
+}
+
+priv fn call_decision_fallback_guarded(
+    fallback_breaker: Option<CircuitBreaker>,
+    fb: DecisionConfig,
+    state_json: str,
+    questions: Vec<DecisionQuestion>,
+    primary_attempts: u64,
+    primary_err: Option<AiError>,
+) -> DecisionResult needs { http.Client, std.sys.Clock } fails { AiError } {
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let fb_allowed = match fallback_breaker {
+        .Some(fb_cb) => fb_cb.allow(now_ms)
+        .None => true
+    }
+    if !fb_allowed {
+        let fb_open_err = AiError.ProviderUnavailable {
+            message: "circuit breaker open for decision fallback '${fb.model}'",
+        }
+        match primary_err {
+            .Some(pe) => fail combine_decision_errors(pe, move fb_open_err)
+            .None => fail AiError.ProviderUnavailable {
+                message: "circuit breakers open for both decision primary and fallback '${fb.model}'",
+            }
+        }
+    }
+    match call_decision_counted(fb, state_json, questions) {
+        .Ok(res) => {
+            if fallback_breaker is .Some(fb_cb) {
+                fb_cb.record_success()
+            }
+            let out = move res
+            out.used_fallback = true
+            out.attempts = primary_attempts + out.attempts
+            move out
+        }
+        .Err((fb_err, _)) => {
+            if fallback_breaker is .Some(fb_cb) {
+                if AiError.is_fallback_eligible(fb_err) {
+                    fb_cb.record_failure(std.sys.Clock.now() / 1_000_000u64)
+                } else {
+                    fb_cb.release_probe()
+                }
+            }
+            match primary_err {
+                .Some(pe) => fail combine_decision_errors(pe, move fb_err)
+                .None => fail fb_err
+            }
         }
     }
 }

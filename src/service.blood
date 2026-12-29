@@ -107,6 +107,7 @@ priv linear struct LiveState {
     issuer: u64,
     next_gen: u64,
     slots: Vec<LiveSlotEntry>,
+    schema_unsupported: Set<str>,
 }
 
 priv fn next_issuer_id() -> u64 {
@@ -119,6 +120,7 @@ priv fn live_state_new() -> std.sync.Shared<std.sync.Mutex<LiveState>> {
         issuer: next_issuer_id(),
         next_gen: 1u64,
         slots: Vec.new_linear<LiveSlotEntry>(),
+        schema_unsupported: Set.new<str>(),
     })
 }
 
@@ -494,7 +496,7 @@ priv fn merge_headers(base: Vec<(str, str)>, extra: Vec<(str, str)>) -> Vec<(str
 priv fn is_schema_rejection_error(err: AiError) -> bool {
     match err {
         .Http { status, message, .. } => {
-            if status != 400u16 {
+            if status != 400u16 && status != 422u16 {
                 return false
             }
             let lower = lower_ascii(message)
@@ -502,9 +504,38 @@ priv fn is_schema_rejection_error(err: AiError) -> bool {
                 || lower.contains("response_format")
                 || lower.contains("responseschema")
                 || lower.contains("response_schema")
+                || lower.contains("structured_output")
         }
         _ => false
     }
+}
+
+priv fn schema_memo_key(model: Model, model_id: str) -> str {
+    "${ProviderKind.as_str(model.provider)}|${Model.effective_base_url(model)}|${model_id}"
+}
+
+priv fn live_is_schema_unsupported(
+    store: view std.sync.Shared<std.sync.Mutex<LiveState>>,
+    key: str,
+) -> bool {
+    std.sync.Shared.with_mutex<LiveState, bool>(
+        store,
+        |mut st: LiveState| -> bool {
+            st.schema_unsupported.contains(key)
+        },
+    )
+}
+
+priv fn live_mark_schema_unsupported(
+    store: view std.sync.Shared<std.sync.Mutex<LiveState>>,
+    key: str,
+) {
+    std.sync.Shared.with_mutex<LiveState, ()>(
+        store,
+        |mut st: LiveState| {
+            let _ = st.schema_unsupported.insert(key.clone())
+        },
+    )
 }
 
 priv fn downgrade_schema_request(req: GenerateRequest) -> GenerateRequest {
@@ -582,27 +613,53 @@ priv fn live_open_stream_once(
     live_insert_slot(store, model.provider, forced_tool, move bh)
 }
 
+priv struct PreparedLiveCall {
+    model_id: str,
+    headers: Vec<(str, str)>,
+    timeouts: aiconnect.transport.TimeoutConfig,
+    can_fallback: bool,
+    schema_key: str,
+    use_downgraded: bool,
+}
+
+priv fn prepare_live_call(
+    store: view std.sync.Shared<std.sync.Mutex<LiveState>>,
+    model: Model,
+    req: GenerateRequest,
+    stream: bool,
+) -> PreparedLiveCall fails { AiError } {
+    validate_request(model, req, stream)?
+    let model_id = resolve_model_id(model, req)
+    let headers = merge_headers(model.default_headers, req.extra_headers)
+    let timeouts = aiconnect.transport.TimeoutConfig {
+        timeout_ms: model.timeout_ms,
+        headers_timeout_ms: model.headers_timeout_ms,
+        idle_timeout_ms: model.idle_timeout_ms,
+        total_deadline_ms: model.total_deadline_ms,
+    }
+    let can_fallback = req.schema_fallback && req.response_schema.is_some()
+    let schema_key = if can_fallback { schema_memo_key(model, model_id) } else { "" }
+    let use_downgraded = can_fallback && live_is_schema_unsupported(store, schema_key)
+    PreparedLiveCall { model_id, headers, timeouts, can_fallback, schema_key, use_downgraded }
+}
+
 /// Live HTTP-backed `Ai` layer over `http.Client` and `std.sys.Clock`.
 pub layer Ai.Live: Ai needs { http.Client, std.sys.Clock } {
     let store: std.sync.Shared<std.sync.Mutex<LiveState>> = live_state_new()
     defer live_state_shutdown(move store)
 
     fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
-        validate_request(model, req, false)?
-        let model_id = resolve_model_id(model, req)
-        let headers = merge_headers(model.default_headers, req.extra_headers)
-        let timeouts = aiconnect.transport.TimeoutConfig {
-            timeout_ms: model.timeout_ms,
-            headers_timeout_ms: model.headers_timeout_ms,
-            idle_timeout_ms: model.idle_timeout_ms,
-            total_deadline_ms: model.total_deadline_ms,
+        let prep = prepare_live_call(store, model, req, false)?
+        if prep.use_downgraded {
+            return live_generate_once(model, downgrade_schema_request(req), prep.model_id, prep.headers, prep.timeouts)?
         }
-        match try live_generate_once(model, req, model_id, headers, timeouts) {
+        match try live_generate_once(model, req, prep.model_id, prep.headers, prep.timeouts) {
             .Ok(resp) => move resp
             .Err(err) => {
-                if req.schema_fallback && req.response_schema.is_some() && is_schema_rejection_error(err) {
+                if prep.can_fallback && is_schema_rejection_error(err) {
+                    live_mark_schema_unsupported(store, prep.schema_key)
                     let fb_req = downgrade_schema_request(req)
-                    let fb_resp = live_generate_once(model, fb_req, model_id, headers, timeouts)?
+                    let fb_resp = live_generate_once(model, fb_req, prep.model_id, prep.headers, prep.timeouts)?
                     let out = move fb_resp
                     out.attempts += 1u64
                     move out
@@ -614,21 +671,17 @@ pub layer Ai.Live: Ai needs { http.Client, std.sys.Clock } {
     }
 
     fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
-        validate_request(model, req, true)?
-        let model_id = resolve_model_id(model, req)
-        let headers = merge_headers(model.default_headers, req.extra_headers)
-        let timeouts = aiconnect.transport.TimeoutConfig {
-            timeout_ms: model.timeout_ms,
-            headers_timeout_ms: model.headers_timeout_ms,
-            idle_timeout_ms: model.idle_timeout_ms,
-            total_deadline_ms: model.total_deadline_ms,
+        let prep = prepare_live_call(store, model, req, true)?
+        if prep.use_downgraded {
+            return live_open_stream_once(store, model, downgrade_schema_request(req), prep.model_id, prep.headers, prep.timeouts)?
         }
-        match try live_open_stream_once(store, model, req, model_id, headers, timeouts) {
+        match try live_open_stream_once(store, model, req, prep.model_id, prep.headers, prep.timeouts) {
             .Ok(h) => move h
             .Err(err) => {
-                if req.schema_fallback && req.response_schema.is_some() && is_schema_rejection_error(err) {
+                if prep.can_fallback && is_schema_rejection_error(err) {
+                    live_mark_schema_unsupported(store, prep.schema_key)
                     let fb_req = downgrade_schema_request(req)
-                    live_open_stream_once(store, model, fb_req, model_id, headers, timeouts)?
+                    live_open_stream_once(store, model, fb_req, prep.model_id, prep.headers, prep.timeouts)?
                 } else {
                     fail err
                 }

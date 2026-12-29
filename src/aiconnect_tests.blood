@@ -2808,3 +2808,421 @@ test "Ai.Log emits aiconnect.stream.done with ttft_ms, duration_ms, tokens, and 
     }
 }
 
+priv fn count_anthropic_cache_breakpoints(body: std.json.Value) -> u64 {
+    let total: u64 = 0u64
+    if body.get_view("system") is .Some(sys) {
+        for i in 0..sys.len() {
+            if json_has(json_at(sys, i), "cache_control") {
+                total += 1u64
+            }
+        }
+    }
+    if body.get_view("tools") is .Some(tools) {
+        for i in 0..tools.len() {
+            if json_has(json_at(tools, i), "cache_control") {
+                total += 1u64
+            }
+        }
+    }
+    if body.get_view("messages") is .Some(msgs) {
+        for i in 0..msgs.len() {
+            if json_at(msgs, i).get_view("content") is .Some(content) {
+                for j in 0..content.len() {
+                    if json_has(json_at(content, j), "cache_control") {
+                        total += 1u64
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+test "schema_fallback memoizes rejected (provider, base_url, model) for generate and open_stream on HTTP 400/422" {
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 422, body: r#"{"error":{"message":"structured_output is not supported"}}"# },
+            SeqReply { status: 200, body: r#"{"model":"qwen-a","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"title\":\"A\",\"question\":\"Q?\"}"}}]}"# },
+            SeqReply { status: 200, body: r#"{"model":"qwen-a","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"title\":\"B\",\"question\":\"Q2?\"}"}}]}"# },
+            SeqReply { status: 200, body: "data: {\"choices\":[{\"delta\":{\"content\":\"{}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n" },
+            SeqReply { status: 200, body: r#"{"model":"qwen-b","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"title\":\"C\",\"question\":\"Q3?\"}"}}]}"# },
+            SeqReply { status: 422, body: r#"{"error":{"message":"response_schema not supported"}}"# },
+            SeqReply { status: 200, body: "data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"{}\"}]}}]}\n\n" },
+            SeqReply { status: 200, body: r#"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"{}"}]}}]}"# },
+            SeqReply { status: 200, body: r#"{"model":"qwen-a","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"title\":\"D\",\"question\":\"Q4?\"}"}}]}"# },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let compat_a = aiconnect.Model.new(.Compat, "qwen-a")
+            .with_base_url("https://gw.local/v1")
+            .with_max_retries(0)
+            .build()?
+        let compat_b = aiconnect.Model.new(.Compat, "qwen-b")
+            .with_base_url("https://gw.local/v1")
+            .with_max_retries(0)
+            .build()?
+        let compat_other_base = aiconnect.Model.new(.Compat, "qwen-a")
+            .with_base_url("https://other.local/v1")
+            .with_max_retries(0)
+            .build()?
+        let gem_a = aiconnect.Model.new(.Google, "gemini-a")
+            .with_api_key("gk")
+            .with_max_retries(0)
+            .build()?
+
+        let r1 = aiconnect.generate_text(
+            compat_a,
+            aiconnect.GenerateRequest.prompt("card")
+                .with_schema<StrictCard>("strict_card")
+                .with_schema_fallback(true),
+        )?
+        assert r1.attempts == 2u64
+
+        // Memoized hit on generate: skips response_schema immediately in 1 round-trip.
+        let r2 = aiconnect.generate_text(
+            compat_a,
+            aiconnect.GenerateRequest.prompt("card")
+                .with_schema<StrictCard>("strict_card")
+                .with_schema_fallback(true),
+        )?
+        assert r2.attempts == 1u64
+
+        // Memoized hit shared with open_stream.
+        let s1 = aiconnect.stream_text(
+            compat_a,
+            aiconnect.GenerateRequest.prompt("card")
+                .with_schema<StrictCard>("strict_card")
+                .with_schema_fallback(true),
+            |_| true,
+        )?
+        assert s1.text == "{}"
+
+        // Different model on the same Ai.Live still tries json_schema.
+        let _ = aiconnect.generate_text(
+            compat_b,
+            aiconnect.GenerateRequest.prompt("card")
+                .with_schema<StrictCard>("strict_card")
+                .with_schema_fallback(true),
+        )?
+
+        // open_stream records rejection into the shared memo set for generate.
+        let gs = aiconnect.stream_text(
+            gem_a,
+            aiconnect.GenerateRequest.prompt("card")
+                .with_schema<StrictCard>("strict_card")
+                .with_schema_fallback(true),
+            |_| true,
+        )?
+        assert gs.text == "{}"
+
+        let g2 = aiconnect.generate_text(
+            gem_a,
+            aiconnect.GenerateRequest.prompt("card")
+                .with_schema<StrictCard>("strict_card")
+                .with_schema_fallback(true),
+        )?
+        assert g2.attempts == 1u64
+
+        // Different base_url for the same provider and model still tries json_schema.
+        let _ = aiconnect.generate_text(
+            compat_other_base,
+            aiconnect.GenerateRequest.prompt("card")
+                .with_schema<StrictCard>("strict_card")
+                .with_schema_fallback(true),
+        )?
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 9
+        assert json_get(json_get(parse_req_json(sent[0]), "response_format"), "type").as_str() == .Some("json_schema")
+        assert json_get(json_get(parse_req_json(sent[1]), "response_format"), "type").as_str() == .Some("json_object")
+        assert json_get(json_get(parse_req_json(sent[2]), "response_format"), "type").as_str() == .Some("json_object")
+        assert json_get(json_get(parse_req_json(sent[3]), "response_format"), "type").as_str() == .Some("json_object")
+        assert json_get(json_get(parse_req_json(sent[4]), "response_format"), "type").as_str() == .Some("json_schema")
+        assert json_has(json_get(parse_req_json(sent[5]), "generationConfig"), "responseSchema")
+        let gem_stream_fb = json_get(parse_req_json(sent[6]), "generationConfig")
+        assert !json_has(gem_stream_fb, "responseSchema")
+        assert json_get(gem_stream_fb, "responseMimeType").as_str() == .Some("application/json")
+        let gem_gen_memo = json_get(parse_req_json(sent[7]), "generationConfig")
+        assert !json_has(gem_gen_memo, "responseSchema")
+        assert json_get(gem_gen_memo, "responseMimeType").as_str() == .Some("application/json")
+        assert json_get(json_get(parse_req_json(sent[8]), "response_format"), "type").as_str() == .Some("json_schema")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "anthropic dual-breakpoint caching marks penultimate stable message and final user message within 4 breakpoints" {
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: r#"{"model":"claude-sonnet-4","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":5,"output_tokens":2}}"# },
+            SeqReply { status: 200, body: r#"{"model":"claude-sonnet-4","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":5,"output_tokens":2}}"# },
+            SeqReply { status: 200, body: r#"{"model":"claude-sonnet-4","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_1","name":"strict_card","input":{"title":"T","question":"Q?"}}],"usage":{"input_tokens":5,"output_tokens":8}}"# },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let ant = aiconnect.Model.new(.Anthropic, "claude-sonnet-4").with_api_key("ak").build()?
+        let tools: Vec<aiconnect.ToolDef> = [
+            aiconnect.ToolDef.of<LookupArgs>("tool_one", "First tool"),
+            aiconnect.ToolDef.of<LookupArgs>("tool_two", "Second tool"),
+        ]
+        let three_turns: Vec<aiconnect.Message> = [
+            aiconnect.Message.user("history"),
+            aiconnect.Message.assistant("ack"),
+            aiconnect.Message.user("current"),
+        ]
+        let _ = aiconnect.generate_text(
+            ant,
+            aiconnect.GenerateRequest.from_messages(three_turns.clone())
+                .with_system("sys")
+                .with_tools(tools.clone())
+                .with_prompt_caching(true),
+        )?
+
+        let tool_turns: Vec<aiconnect.Message> = [
+            aiconnect.Message.user("history"),
+            aiconnect.Message {
+                role: .Assistant,
+                parts: [
+                    .ToolCall(aiconnect.ToolCall {
+                        id: "tc_1",
+                        name: "tool_one",
+                        arguments_json: r#"{"query":"hi"}"#,
+                    }),
+                ],
+            },
+            aiconnect.Message {
+                role: .Tool,
+                parts: [
+                    .ToolResult {
+                        tool_call_id: "tc_1",
+                        name: "tool_one",
+                        content: "found",
+                        is_error: false,
+                    },
+                ],
+            },
+            aiconnect.Message.user("current"),
+        ]
+        let _ = aiconnect.generate_text(
+            ant,
+            aiconnect.GenerateRequest.from_messages(move tool_turns)
+                .with_system("sys")
+                .with_tools(move tools)
+                .with_prompt_caching(true),
+        )?
+
+        let _ = aiconnect.generate_text(
+            ant,
+            aiconnect.GenerateRequest.from_messages(move three_turns)
+                .with_system("sys")
+                .with_schema<StrictCard>("strict_card")
+                .with_prompt_caching(true),
+        )?
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3
+
+        let b0 = parse_req_json(sent[0])
+        assert json_has(json_at(json_get(b0, "system"), 0), "cache_control")
+        assert !json_has(json_at(json_get(b0, "tools"), 0), "cache_control")
+        assert json_has(json_at(json_get(b0, "tools"), 1), "cache_control")
+        let m0 = json_get(b0, "messages")
+        assert !json_has(json_at(json_get(json_at(m0, 0), "content"), 0), "cache_control")
+        assert json_has(json_at(json_get(json_at(m0, 1), "content"), 0), "cache_control")
+        assert json_has(json_at(json_get(json_at(m0, 2), "content"), 0), "cache_control")
+        assert count_anthropic_cache_breakpoints(b0) == 4u64
+
+        // normalize_tool_messages merges tool_result + trailing user turn into m1[2];
+        // dual-breakpoint skips non-cacheable tool_use at m1[1] and caches m1[0] and m1[2]'s last part.
+        let b1 = parse_req_json(sent[1])
+        let m1 = json_get(b1, "messages")
+        assert m1.len() == 3u64
+        assert json_has(json_at(json_get(json_at(m1, 0), "content"), 0), "cache_control")
+        assert !json_has(json_at(json_get(json_at(m1, 1), "content"), 0), "cache_control")
+        assert !json_has(json_at(json_get(json_at(m1, 2), "content"), 0), "cache_control")
+        assert json_has(json_at(json_get(json_at(m1, 2), "content"), 1), "cache_control")
+        assert count_anthropic_cache_breakpoints(b1) == 4u64
+
+        // Forced schema tool + system + dual message breakpoints stay within 4 total.
+        let b2 = parse_req_json(sent[2])
+        assert json_has(json_at(json_get(b2, "system"), 0), "cache_control")
+        assert json_has(json_at(json_get(b2, "tools"), 0), "cache_control")
+        let m2 = json_get(b2, "messages")
+        assert !json_has(json_at(json_get(json_at(m2, 0), "content"), 0), "cache_control")
+        assert json_has(json_at(json_get(json_at(m2, 1), "content"), 0), "cache_control")
+        assert json_has(json_at(json_get(json_at(m2, 2), "content"), 0), "cache_control")
+        assert count_anthropic_cache_breakpoints(b2) == 4u64
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "generate_object repair disables prompt_caching_system_only when prompt_caching is true" {
+    let model = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk").build()?
+    provide {
+        aiconnect.Ai.Stub([
+            .Text("not json"),
+            .Text(r#"{"title":"Fixed","question":"Why?"}"#),
+            .Text("not json"),
+            .Text(r#"{"title":"Fixed","question":"Why?"}"#),
+        ]),
+    } {
+        let (_, _) = aiconnect.generate_object<StrictCard>(
+            model,
+            aiconnect.GenerateRequest.prompt("make card")
+                .with_prompt_caching(true)
+                .with_prompt_caching_system_only(true),
+        )?
+        let (_, _) = aiconnect.generate_object<StrictCard>(
+            model,
+            aiconnect.GenerateRequest.prompt("make card")
+                .with_prompt_caching(false)
+                .with_prompt_caching_system_only(true),
+        )?
+        let calls = aiconnect.AiStubCtrl.calls()
+        assert calls.len() == 4
+        assert calls[0].1.prompt_caching
+        assert calls[0].1.prompt_caching_system_only
+        assert calls[1].1.prompt_caching
+        assert !calls[1].1.prompt_caching_system_only
+        assert !calls[2].1.prompt_caching
+        assert calls[2].1.prompt_caching_system_only
+        assert !calls[3].1.prompt_caching
+        assert calls[3].1.prompt_caching_system_only
+    }
+
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: r#"{"model":"claude-sonnet-4","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_1","name":"response","input":{"wrong":true}}],"usage":{"input_tokens":10,"output_tokens":5}}"# },
+            SeqReply { status: 200, body: r#"{"model":"claude-sonnet-4","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_2","name":"response","input":{"title":"Fixed","question":"Why?"}}],"usage":{"input_tokens":10,"output_tokens":5}}"# },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let ant = aiconnect.Model.new(.Anthropic, "claude-sonnet-4").with_api_key("ak").build()?
+        let (card, _) = aiconnect.generate_object<StrictCard>(
+            ant,
+            aiconnect.GenerateRequest.prompt("make card")
+                .with_system("sys")
+                .with_prompt_caching(true)
+                .with_prompt_caching_system_only(true),
+        )?
+        assert card.title == "Fixed"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        let turn1 = parse_req_json(sent[0])
+        assert !json_has(json_at(json_get(json_at(json_get(turn1, "messages"), 0), "content"), 0), "cache_control")
+        let turn2 = parse_req_json(sent[1])
+        let msgs2 = json_get(turn2, "messages")
+        assert json_has(json_at(json_get(json_at(msgs2, 1), "content"), 0), "cache_control")
+        assert json_has(json_at(json_get(json_at(msgs2, 2), "content"), 0), "cache_control")
+        assert count_anthropic_cache_breakpoints(turn2) == 4u64
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "decide_with_breakers trips both endpoints to zero-I/O ProviderUnavailable and CircuitBreaker.reset restores Closed calls" {
+    let qs: Vec<aiconnect.DecisionQuestion> = [
+        aiconnect.DecisionQuestion { key: "risk", text: "Risk?" },
+    ]
+    let primary = aiconnect.DecisionConfig {
+        protocol: .GeminiDecisions,
+        base_url: "https://primary.local",
+        model: "gem-p",
+        max_retries: 0,
+    }
+    let backup = aiconnect.DecisionConfig {
+        protocol: .SystemOne,
+        base_url: "https://backup.local",
+        model: "s1-b",
+        max_retries: 0,
+    }
+
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 503, body: r#"{"error":{"message":"p down"}}"# },
+            SeqReply { status: 503, body: r#"{"error":{"message":"fb down"}}"# },
+            SeqReply { status: 200, body: r#"{"model":"s1-b","answers":{"risk":{"noul":0.8}}}"# },
+            SeqReply { status: 200, body: r#"{"model":"gem-p","answers":{"risk":{"noul":0.2}}}"# },
+        ]),
+        std.sys.Clock.Test,
+    } {
+        std.sys.Clock.TestControl.reset()
+        let p_cb = aiconnect.CircuitBreaker.new(aiconnect.CircuitBreakerConfig {
+            failure_threshold: 1,
+            open_duration_ms: 30_000,
+        })
+        defer aiconnect.CircuitBreaker.release(move p_cb)
+        let fb_cb = aiconnect.CircuitBreaker.new(aiconnect.CircuitBreakerConfig {
+            failure_threshold: 1,
+            open_duration_ms: 30_000,
+        })
+        defer aiconnect.CircuitBreaker.release(move fb_cb)
+
+        let both_fail = try aiconnect.decide_with_breakers(p_cb, .Some(aiconnect.CircuitBreaker.share(fb_cb)), primary, .Some(backup.clone()), "{}", qs)
+        match both_fail {
+            .Err(err) => {
+                let msg = aiconnect.AiError.message(err)
+                assert msg.contains("p down")
+                assert msg.contains("fb down")
+            }
+            .Ok(_) => assert false
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+
+        // Both breakers open: zero HTTP calls and immediate ProviderUnavailable.
+        let both_open = try aiconnect.decide_with_breakers(p_cb, .Some(aiconnect.CircuitBreaker.share(fb_cb)), primary, .Some(backup.clone()), "{}", qs)
+        assert both_open is .Err(.ProviderUnavailable { .. })
+        assert http.ClientStubCtrl.request_count() == 2
+
+        // Reset only fallback breaker while primary stays open.
+        let t0 = std.sys.Clock.now() / 1_000_000u64
+        aiconnect.CircuitBreaker.reset(fb_cb)
+        assert p_cb.is_open(t0)
+        assert !fb_cb.is_open(t0)
+        let fb_ok = aiconnect.decide_with_breakers(p_cb, .Some(aiconnect.CircuitBreaker.share(fb_cb)), primary, .Some(backup.clone()), "{}", qs)?
+        assert fb_ok.used_fallback
+        assert fb_ok.prob("risk") == 0.8
+        assert http.ClientStubCtrl.request_count() == 3
+        assert http.ClientStubCtrl.requests()[2].url.contains("backup.local")
+
+        // Reset primary breaker: next call hits primary immediately without waiting for cooldown.
+        aiconnect.CircuitBreaker.reset(p_cb)
+        assert !p_cb.is_open(t0)
+        let p_ok = aiconnect.decide_with_breakers(p_cb, .Some(aiconnect.CircuitBreaker.share(fb_cb)), primary, .Some(backup), "{}", qs)?
+        assert !p_ok.used_fallback
+        assert p_ok.prob("risk") == 0.2
+        assert http.ClientStubCtrl.request_count() == 4
+        assert http.ClientStubCtrl.requests()[3].url.contains("primary.local")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // Verify reset clears HalfOpen in-flight probe and consecutive failure count.
+    provide {
+        std.sys.Clock.Test,
+    } {
+        std.sys.Clock.TestControl.reset()
+        let cb = aiconnect.CircuitBreaker.new(aiconnect.CircuitBreakerConfig {
+            failure_threshold: 2,
+            open_duration_ms: 30_000,
+        })
+        defer aiconnect.CircuitBreaker.release(move cb)
+        let t0 = std.sys.Clock.now() / 1_000_000u64
+        cb.record_failure(t0)
+        cb.record_failure(t0)
+        std.sys.Clock.TestControl.advance(std.time.millis(30_000))
+        let t1 = std.sys.Clock.now() / 1_000_000u64
+        assert cb.allow(t1)
+        assert !cb.allow(t1)
+        aiconnect.CircuitBreaker.reset(cb)
+        assert !cb.is_open(t1)
+        assert cb.allow(t1)
+        cb.record_failure(t1)
+        assert !cb.is_open(t1)
+    }
+}
+

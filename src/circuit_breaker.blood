@@ -176,6 +176,12 @@ pub fn CircuitBreaker.record_success(cb: CircuitBreaker) {
     breaker_record_success_raw(cb.state)
 }
 
+/// Forcibly reset the circuit breaker to `Closed`, clearing consecutive failures,
+/// open timestamp, and any in-flight `HalfOpen` probe.
+pub fn CircuitBreaker.reset(cb: CircuitBreaker) {
+    breaker_record_success_raw(cb.state)
+}
+
 /// Record a provider/transport failure, opening the circuit once `failure_threshold` is reached
 /// or immediately re-opening if a `HalfOpen` probe failed.
 pub fn CircuitBreaker.record_failure(cb: CircuitBreaker, now_ms: u64) {
