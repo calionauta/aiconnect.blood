@@ -212,6 +212,7 @@ priv struct ModelQuirks {
     use_max_completion_tokens: bool = false,
     no_temperature: bool = false,
     no_reasoning_effort: bool = false,
+    prefer_low_reasoning_effort: bool = false,
     no_stream_options: bool = false,
 }
 
@@ -224,6 +225,7 @@ priv fn merge_quirks(a: ModelQuirks, b: ModelQuirks) -> ModelQuirks {
         use_max_completion_tokens: a.use_max_completion_tokens || b.use_max_completion_tokens,
         no_temperature: a.no_temperature || b.no_temperature,
         no_reasoning_effort: a.no_reasoning_effort || b.no_reasoning_effort,
+        prefer_low_reasoning_effort: a.prefer_low_reasoning_effort || b.prefer_low_reasoning_effort,
         no_stream_options: a.no_stream_options || b.no_stream_options,
     }
 }
@@ -755,6 +757,8 @@ priv fn apply_quirks_to_request(req: GenerateRequest, quirks: ModelQuirks) -> Ge
     }
     if quirks.no_reasoning_effort {
         out.reasoning_effort = ""
+    } else if quirks.prefer_low_reasoning_effort && lower_ascii(out.reasoning_effort.trim()) == "none" {
+        out.reasoning_effort = "low"
     }
     if quirks.no_json_mode && (out.json_mode || out.response_schema.is_some()) {
         out.response_schema = .None
@@ -811,6 +815,13 @@ priv fn detect_quirk_adaptation(
         && !req.reasoning_effort.trim().is_empty()
         && is_param_rejected(lower, "reasoning_effort")
     {
+        if !current.prefer_low_reasoning_effort
+            && lower_ascii(req.reasoning_effort.trim()) == "none"
+            && lower.contains("must be one of")
+            && lower.contains("low")
+        {
+            return .Some((ModelQuirks { prefer_low_reasoning_effort: true }, memoize))
+        }
         return .Some((ModelQuirks { no_reasoning_effort: true }, memoize))
     }
     if (req.schema_fallback || req.json_mode) && is_schema_rejection_error(err) {

@@ -74,26 +74,33 @@ pub fn encode_request_with_options(
     }
     aiconnect.json.write_str_array_field(mut w, "stop", req.stop_sequences)
     if req.response_schema is .Some(rs) {
-        let parsed = try std.json.Value.parse(rs.schema_json)
-        match parsed {
-            .Ok(schema_val) => {
-                let (norm, is_strict) = aiconnect.json.normalize_schema_openai(schema_val)
-                w.key("response_format")
-                w.begin_object()
-                w.field_str("type", "json_schema")
-                w.key("json_schema")
-                w.begin_object()
-                w.field_str("name", if rs.name.trim().is_empty() { "response" } else { rs.name.trim() })
-                w.field_bool("strict", is_strict)
-                aiconnect.json.write_raw_or_empty_obj(mut w, "schema", std.json.Value.encode(norm))
-                w.end_object()
-                w.end_object()
-            }
-            .Err(_) => {
-                w.key("response_format")
-                w.begin_object()
-                w.field_str("type", "json_object")
-                w.end_object()
+        if !caps.structured_output && req.schema_fallback {
+            w.key("response_format")
+            w.begin_object()
+            w.field_str("type", "json_object")
+            w.end_object()
+        } else {
+            let parsed = try std.json.Value.parse(rs.schema_json)
+            match parsed {
+                .Ok(schema_val) => {
+                    let (norm, is_strict) = aiconnect.json.normalize_schema_openai(schema_val)
+                    w.key("response_format")
+                    w.begin_object()
+                    w.field_str("type", "json_schema")
+                    w.key("json_schema")
+                    w.begin_object()
+                    w.field_str("name", if rs.name.trim().is_empty() { "response" } else { rs.name.trim() })
+                    w.field_bool("strict", is_strict)
+                    aiconnect.json.write_raw_or_empty_obj(mut w, "schema", std.json.Value.encode(norm))
+                    w.end_object()
+                    w.end_object()
+                }
+                .Err(_) => {
+                    w.key("response_format")
+                    w.begin_object()
+                    w.field_str("type", "json_object")
+                    w.end_object()
+                }
             }
         }
     } else if req.json_mode {

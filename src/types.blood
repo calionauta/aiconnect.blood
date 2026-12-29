@@ -143,6 +143,17 @@ pub fn ModelCapabilities.for_model(provider: ProviderKind, model: str) -> ModelC
                     prompt_caching: false,
                     use_max_completion_tokens: true,
                 }
+            } else if (provider == .Compat || provider == .OpenRouter) && lower_ascii(model.trim()).contains("deepseek") {
+                ModelCapabilities {
+                    tools: true,
+                    structured_output: false,
+                    reasoning: false,
+                    temperature: true,
+                    streaming: true,
+                    vision: true,
+                    prompt_caching: false,
+                    use_max_completion_tokens: false,
+                }
             } else {
                 ModelCapabilities {}
             }

@@ -141,7 +141,9 @@ priv fn validate_response_schema(
 ) -> () fails { AiError } {
     let .Some(rs) = req.response_schema else { return () }
     if !caps.structured_output {
-        fail AiError.Unsupported { provider: pname.clone(), model: model_id.clone(), capability: "structured_output" }
+        if !req.schema_fallback {
+            fail AiError.Unsupported { provider: pname.clone(), model: model_id.clone(), capability: "structured_output" }
+        }
     }
     if m.provider == .Anthropic
         && is_active_reasoning_effort(req.reasoning_effort)

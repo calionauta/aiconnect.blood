@@ -4687,7 +4687,7 @@ test "Compat and OpenRouter forward explicit reasoning_effort low and none even 
     }
 }
 
-test "Ai.Negotiate strips and memoizes reasoning_effort on 'must be one of' rejection" {
+test "Ai.Negotiate adapts 'none' to 'low' on 'must be one of' rejection, then strips if 'low' is also rejected" {
     provide {
         http.Client.Stub(.empty()),
         SeqHttp([
@@ -4697,6 +4697,11 @@ test "Ai.Negotiate strips and memoizes reasoning_effort on 'must be one of' reje
             },
             SeqReply { status: 200, body: r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok-1"}}]}"# },
             SeqReply { status: 200, body: r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok-2"}}]}"# },
+            SeqReply {
+                status: 400,
+                body: r#"{"error":{"message":"reasoning_effort is unsupported"}}"#,
+            },
+            SeqReply { status: 200, body: r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok-3"}}]}"# },
         ]),
         std.sys.Clock.Fixed,
         aiconnect.Ai.Live,
@@ -4719,15 +4724,68 @@ test "Ai.Negotiate strips and memoizes reasoning_effort on 'must be one of' reje
         )?
         assert r2.text == "ok-2"
         assert r2.attempts == 1u64
+        let r3 = aiconnect.generate_text(
+            model,
+            aiconnect.GenerateRequest.prompt("third").with_reasoning_effort("none"),
+        )?
+        assert r3.text == "ok-3"
+        assert r3.attempts == 2u64
 
         let sent = http.ClientStubCtrl.requests()
-        assert sent.len() == 3
+        assert sent.len() == 5
         let b0 = parse_req_json(sent[0])
         assert json_get(b0, "reasoning_effort").as_str() == .Some("none")
         let b1 = parse_req_json(sent[1])
-        assert !json_has(b1, "reasoning_effort")
+        assert json_get(b1, "reasoning_effort").as_str() == .Some("low")
         let b2 = parse_req_json(sent[2])
-        assert !json_has(b2, "reasoning_effort")
+        assert json_get(b2, "reasoning_effort").as_str() == .Some("low")
+        let b3 = parse_req_json(sent[3])
+        assert json_get(b3, "reasoning_effort").as_str() == .Some("low")
+        let b4 = parse_req_json(sent[4])
+        assert !json_has(b4, "reasoning_effort")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "DeepSeek Compat disables strict json_schema and falls back to json_object when schema_fallback is true" {
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: r#"{"model":"deepseek-v4.1-flash","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"ok\":true}"}}]}"# },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let m = aiconnect.Model.new(.Compat, "deepseek-v4.1-flash")
+            .with_base_url("http://127.0.0.1:9999/v1")
+            .with_api_key("k")
+            .with_max_retries(0)
+            .build()?
+        assert !m.capabilities.structured_output
+        let m_or = aiconnect.Model.new(.OpenRouter, "deepseek/deepseek-chat")
+            .with_api_key("k")
+            .build()?
+        assert !m_or.capabilities.structured_output
+
+        let schema = aiconnect.ResponseSchema { name: "ok_obj", schema_json: r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}"# }
+        let strict_res = try aiconnect.generate_text(
+            m,
+            aiconnect.GenerateRequest.prompt("strict").with_response_schema(schema.clone()),
+        )
+        assert strict_res.is_err()
+
+        let fb_resp = aiconnect.generate_text(
+            m,
+            aiconnect.GenerateRequest.prompt("fallback")
+                .with_response_schema(schema)
+                .with_schema_fallback(true),
+        )?
+        assert fb_resp.text == r#"{"ok":true}"#
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        let b0 = parse_req_json(sent[0])
+        assert json_get(json_get(b0, "response_format"), "type").as_str() == .Some("json_object")
         assert http.ClientStubCtrl.open_body_count() == 0
     }
 }
