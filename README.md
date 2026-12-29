@@ -4,7 +4,7 @@
 >
 > Ship reliable LLM integrations without framework bloat or extra package grants: compile-time `@derive(std.JsonSchema)` output with automatic 1-shot diagnostic repair, real chunk-by-chunk cancelable streaming, multi-step tool loops with human-in-the-loop pause, semantic decision triage, and composable `service`/`layer` middleware (`Ai.Fallback`, `Ai.Log`, and 100% offline `Ai.Stub`).
 
-`Version: v0.5.1` · `Blood: 0.0.25` · `Deps: http only (zero extra grants)` · `Tests: 100% offline` · `License: MIT`
+`Version: v0.5.2` · `Blood: 0.0.25` · `Deps: http only (zero extra grants)` · `Tests: 100% offline` · `License: MIT`
 
 ---
 
@@ -54,7 +54,7 @@ Add `aiconnect` to your `package.blood`. **No additional `Grant` entries are nee
 ```blood
 Dep {
     name: "aiconnect"
-    source: .Git { url: "https://github.com/calionauta/aiconnect.blood.git", tag: "v0.5.1" }
+    source: .Git { url: "https://github.com/calionauta/aiconnect.blood.git", tag: "v0.5.2" }
 }
 ```
 
@@ -189,7 +189,9 @@ let resp = aiconnect.generate_text(anthropic_model, req)?
 
 ### 3. Real Incremental Streaming & Cancellation
 
-`stream_text` reads chunks directly from `http.Client.open` (never buffering the whole response; `Ai.Live` uses pooled `LiveSlotEntry` state), flushes trailing SSE frames on EOF, handles sparse tool-call block indices cleanly, and closes the `BodyHandle` on every exit path.
+`stream_text` reads chunks directly from `http.Client.open` (never buffering the whole response; `Ai.Live` uses pooled `LiveSlotEntry` state and `STREAM_READ_CHUNK_BYTES = 16_384`), populates `GenerateResponse.ttft_ms` from `StreamHandle.ttft_ms(handle)` via `Ai.Live` (`0` on `Ai.Stub`, preserved across `Ai.Fallback` / `Ai.CircuitBreaker` / `Ai.FallbackChain`), flushes trailing SSE frames on EOF, handles sparse tool-call block indices cleanly, and closes the `BodyHandle` on every exit path.
+
+> **HTTP client layer note (empirical loopback probe, Blood 0.0.25):** Wire `http.Client.Live` or `http.Client.Reactor` for true incremental streaming — on a local Node SSE server emitting 3 chunks at `0 / 250 / 500ms` (`[DONE]` at `520ms`), `http.Client.Reactor` delivered `open` at `0–8ms` and chunks at `0–9 / 252–260 / 502–509 / 521–529ms` across `N = 16384, 512, 64` (both `chunked` and `Content-Length`). By contrast, `http.ClientFetch` buffered the full body inside `http.Client.open()` until EOF (`open` returned at `521–534ms` for every `N`). Keep `STREAM_READ_CHUNK_BYTES = 16_384` and avoid `http.ClientFetch` for live streaming.
 
 ```blood
 let resp = aiconnect.stream_text(model, req, |ev| {
@@ -271,7 +273,7 @@ provide {
 }
 ```
 
-- **Runtime capability discovery (`Ai.Live`):** On deterministic HTTP `400`/`422` parameter rejections, `Ai.Live` learns and memoizes per-`(provider, base_url, model)` quirks (`no_cache_fields`, `no_json_schema`, `no_json_mode`, `use_max_completion_tokens`, `no_temperature`, `no_reasoning_effort`, `no_stream_options`), retries up to 3 distinct adaptations, and applies learned quirks before sending Turn 2..N (0 retries).
+- **Runtime capability discovery (`Ai.Live`):** On deterministic HTTP `400`/`422` parameter rejections, `Ai.Live` learns and memoizes per-`(provider, base_url, model)` quirks (`no_cache_fields`, `no_json_schema`, `no_json_mode`, `use_max_completion_tokens`, `no_temperature`, `no_reasoning_effort`, `no_stream_options`), retries up to 3 distinct adaptations, and applies learned quirks before sending Turn 2..N (0 retries). Gateway-wrapped HTTP `5xx` and inline `StreamProtocol` errors carrying explicit parameter/schema rejection phrasing adapt and retry **for that call only** without memoizing into `LiveState.quirks` (so a failover backend cannot poison the primary alias); generic `502`/`503` responses never trigger adaptation.
 - **Pre-first-token stream failover:** `Ai.Fallback`, `Ai.CircuitBreaker`, and `Ai.FallbackChain` peek the first `StreamEvent` on `open_stream`, buffer it on `StreamHandle`, and transparently close the dead handle and fail over if the first event fails with a fallback-eligible error or yields `.Error(...)`.
 
 ### 7. Semantic Decision Triage (`decide`)

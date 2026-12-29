@@ -3885,3 +3885,336 @@ test "compat alias emits explicit reasoning_effort none while preserving tempera
     }
 }
 
+priv fn flag_state_new() -> std.sync.Shared<std.sync.Mutex<bool>> {
+    std.sync.Shared.new_mutex<bool>(false)
+}
+
+priv fn flag_state_release(move st: std.sync.Shared<std.sync.Mutex<bool>>) {
+    std.sync.Shared.release_mutex<bool>(move st)
+}
+
+priv layer ClockAdvancingRead(advance_ms: u64): http.Client needs { http.Client, std.sys.Clock.TestControl } {
+    let advanced: std.sync.Shared<std.sync.Mutex<bool>> = flag_state_new()
+    defer flag_state_release(move advanced)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.sync.Shared.with_mutex<bool, ()>(advanced, |mut flag: bool| { flag = false })
+        http.Client.open(req)?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let should_advance = std.sync.Shared.with_mutex<bool, bool>(advanced, |mut flag: bool| -> bool {
+            if !flag {
+                flag = true
+                true
+            } else {
+                false
+            }
+        })
+        if should_advance && advance_ms > 0u64 {
+            std.sys.Clock.TestControl.advance(std.time.millis(advance_ms.to_i64()))
+        }
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+test "gateway-wrapped 5xx parameter rejection adapts once without poisoning LiveState.quirks" {
+    // 1. Wrapped HTTP 502 rejecting reasoning_effort 'none' adapts this call only; next call still sends it.
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply {
+                status: 502,
+                body: r#"{"error":{"message":"Upstream request failed: [invalid_request_error] reasoning_effort 'none' is not supported for model 'muse-ember-1.1'"}}"#,
+            },
+            SeqReply {
+                status: 200,
+                body: r#"{"model":"dev-alias","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"retried"}}]}"#,
+            },
+            SeqReply {
+                status: 200,
+                body: r#"{"model":"dev-alias","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"fresh"}}]}"#,
+            },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let alias = aiconnect.Model.new(.Compat, "dev-alias")
+            .with_base_url("https://gateway.local/v1")
+            .with_max_retries(0)
+            .build()?
+        let req = aiconnect.GenerateRequest.prompt("hi")
+            .with_reasoning_effort("none")
+            .with_temperature(0.4)
+        let r1 = aiconnect.generate_text(alias, req)?
+        assert r1.text == "retried"
+        assert r1.attempts == 2u64
+
+        let r2 = aiconnect.generate_text(alias, req)?
+        assert r2.text == "fresh"
+        assert r2.attempts == 1u64
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3
+        let b0 = parse_req_json(sent[0])
+        assert json_get(b0, "reasoning_effort").as_str() == .Some("none")
+        assert json_get(b0, "temperature").as_f64() == .Some(0.4)
+        let b1 = parse_req_json(sent[1])
+        assert !json_has(b1, "reasoning_effort")
+        assert json_get(b1, "temperature").as_f64() == .Some(0.4)
+        let b2 = parse_req_json(sent[2])
+        assert json_get(b2, "reasoning_effort").as_str() == .Some("none")
+        assert json_get(b2, "temperature").as_f64() == .Some(0.4)
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 2. Wrapped HTTP 500 rejecting json_schema falls back to json_object for this call only.
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply {
+                status: 500,
+                body: r#"{"error":{"message":"Upstream request failed: json_schema is not supported by backend"}}"#,
+            },
+            SeqReply {
+                status: 200,
+                body: r#"{"model":"dev-alias","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"title\":\"A\",\"question\":\"Q?\"}"}}]}"#,
+            },
+            SeqReply {
+                status: 200,
+                body: r#"{"model":"dev-alias","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"title\":\"B\",\"question\":\"Q2?\"}"}}]}"#,
+            },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let alias = aiconnect.Model.new(.Compat, "dev-alias")
+            .with_base_url("https://gateway.local/v1")
+            .with_max_retries(0)
+            .build()?
+        let req = aiconnect.GenerateRequest.prompt("produce card")
+            .with_schema<StrictCard>("strict_card")
+            .with_schema_fallback(true)
+        let r1 = aiconnect.generate_text(alias, req)?
+        assert r1.attempts == 2u64
+        let r2 = aiconnect.generate_text(alias, req)?
+        assert r2.attempts == 1u64
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3
+        assert json_get(json_get(parse_req_json(sent[0]), "response_format"), "type").as_str() == .Some("json_schema")
+        assert json_get(json_get(parse_req_json(sent[1]), "response_format"), "type").as_str() == .Some("json_object")
+        assert json_get(json_get(parse_req_json(sent[2]), "response_format"), "type").as_str() == .Some("json_schema")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 3. Wrapped HTTP 502 rejecting stream_options adapts this stream call only; next stream still sends it.
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 502, body: r#"{"error":{"message":"Upstream request failed: unknown parameter stream_options"}}"# },
+            SeqReply { status: 200, body: "data: {\"choices\":[{\"delta\":{\"content\":\"s1\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n" },
+            SeqReply { status: 200, body: "data: {\"choices\":[{\"delta\":{\"content\":\"s2\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n" },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let alias = aiconnect.Model.new(.Compat, "dev-stream")
+            .with_base_url("https://gateway.local/v1")
+            .with_max_retries(0)
+            .build()?
+        let s1 = aiconnect.stream_text(alias, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
+        assert s1.text == "s1"
+        let s2 = aiconnect.stream_text(alias, aiconnect.GenerateRequest.prompt("hi2"), |_| true)?
+        assert s2.text == "s2"
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3
+        assert json_has(parse_req_json(sent[0]), "stream_options")
+        assert !json_has(parse_req_json(sent[1]), "stream_options")
+        assert json_has(parse_req_json(sent[2]), "stream_options")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "generic 502 Bad Gateway, 503 Service Unavailable, and non-rejection 5xx messages never trigger quirk adaptation" {
+    let req = aiconnect.GenerateRequest.prompt("hi")
+        .with_reasoning_effort("none")
+        .with_temperature(0.4)
+        .with_prompt_cache_key("sys-v1")
+        .with_max_tokens(128)
+        .with_schema<StrictCard>("strict_card")
+        .with_schema_fallback(true)
+    let alias = aiconnect.Model.new(.Compat, "gw-alias")
+        .with_base_url("https://gw.local/v1")
+        .with_max_retries(0)
+        .build()?
+
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 502, body: "502 Bad Gateway" },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let res = try aiconnect.generate_text(alias, req)
+        assert res is .Err(.Http { status: 502u16, .. })
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 503, body: r#"{"error":{"message":"Service Unavailable"}}"# },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let res = try aiconnect.generate_text(alias, req)
+        assert res is .Err(.Http { status: 503u16, .. })
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // Mentions response_format and prompt_cache_key without rejection phrasing -> no adaptation.
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 502, body: r#"{"error":{"message":"gateway timeout forwarding response_format and prompt_cache_key"}}"# },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let res = try aiconnect.generate_text(alias, req)
+        assert res is .Err(.Http { status: 502u16, .. })
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "stream_text populates GenerateResponse.ttft_ms from Ai.Live clock and preserves it across Fallback, CircuitBreaker, and FallbackChain while Ai.Stub stays 0" {
+    let ok_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi \"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"there\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let primary = aiconnect.Model.new(.Compat, "m-primary")
+        .with_base_url("https://primary.local/v1")
+        .with_max_retries(0)
+        .build()?
+    let backup = aiconnect.Model.new(.Compat, "m-backup")
+        .with_base_url("https://backup.local/v1")
+        .with_max_retries(0)
+        .build()?
+
+    // 1. Direct Ai.Live with Clock.Test advancing 35ms before first chunk.
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: ok_sse.clone() },
+        ]),
+        ClockAdvancingRead(35u64),
+        aiconnect.Ai.Live,
+    } {
+        std.sys.Clock.TestControl.reset()
+        let resp = aiconnect.stream_text(primary, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
+        assert resp.text == "hi there"
+        assert resp.ttft_ms == 35u64
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 2. Direct Ai.Live with zero elapsed time clamps ttft_ms >= 1.
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: ok_sse.clone() },
+        ]),
+        aiconnect.Ai.Live,
+    } {
+        std.sys.Clock.TestControl.reset()
+        let resp = aiconnect.stream_text(primary, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
+        assert resp.text == "hi there"
+        assert resp.ttft_ms == 1u64
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 3. Ai.Fallback preserves ttft_ms through open_stream_peeked (both on backup failover and primary ok).
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 503, body: "unavailable" },
+            SeqReply { status: 200, body: ok_sse.clone() },
+        ]),
+        ClockAdvancingRead(27u64),
+        aiconnect.Ai.Live,
+        aiconnect.Ai.Fallback(backup.clone()),
+    } {
+        std.sys.Clock.TestControl.reset()
+        let resp = aiconnect.stream_text(primary, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
+        assert resp.text == "hi there"
+        assert resp.used_fallback
+        assert resp.ttft_ms == 27u64
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 4. Ai.CircuitBreaker preserves ttft_ms through open_stream_peeked.
+    let cb = aiconnect.CircuitBreaker.new(aiconnect.CircuitBreakerConfig { failure_threshold: 2, open_duration_ms: 30_000 })
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: ok_sse.clone() },
+        ]),
+        ClockAdvancingRead(19u64),
+        aiconnect.Ai.Live,
+        aiconnect.Ai.CircuitBreaker(move cb, .Some(backup.clone())),
+    } {
+        std.sys.Clock.TestControl.reset()
+        let resp = aiconnect.stream_text(primary, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
+        assert resp.text == "hi there"
+        assert !resp.used_fallback
+        assert resp.ttft_ms == 19u64
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 5. Stacked Ai.Fallback + Ai.FallbackChain (double open_stream_peeked) preserves ttft_ms.
+    let cfg = aiconnect.CircuitBreakerConfig { failure_threshold: 1, open_duration_ms: 30_000 }
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: ok_sse.clone() },
+        ]),
+        ClockAdvancingRead(53u64),
+        aiconnect.Ai.Live,
+        aiconnect.Ai.Fallback(backup.clone()),
+        aiconnect.Ai.FallbackChain([backup], cfg),
+    } {
+        std.sys.Clock.TestControl.reset()
+        let resp = aiconnect.stream_text(primary, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
+        assert resp.text == "hi there"
+        assert resp.ttft_ms == 53u64
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 6. Ai.Stub stays clock-free with ttft_ms == 0.
+    provide {
+        aiconnect.Ai.Stub([
+            .Stream([.TextDelta("stub "), .TextDelta("ok"), .Done(.Stop)]),
+        ]),
+    } {
+        let resp = aiconnect.stream_text(primary, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
+        assert resp.text == "stub ok"
+        assert resp.ttft_ms == 0u64
+    }
+}
+

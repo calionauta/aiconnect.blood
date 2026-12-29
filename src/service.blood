@@ -10,12 +10,19 @@ pub linear struct StreamHandle {
     priv slot: u64,
     priv gen: u64,
     priv used_fallback: bool = false,
+    priv ttft_ms: u64 = 0,
     priv pending_first: Option<StreamEvent> = .None,
 }
 
 /// True when `Ai.Fallback` routed this stream to the configured backup model.
 pub fn StreamHandle.used_fallback(h: StreamHandle) -> bool {
     h.used_fallback
+}
+
+/// Elapsed milliseconds from `Ai.Live.open_stream` start to the first non-empty
+/// text, reasoning, or tool-call delta (`0` on `Ai.Stub` or when no content delta arrived).
+pub fn StreamHandle.ttft_ms(h: StreamHandle) -> u64 {
+    h.ttft_ms
 }
 
 /// Composable, pull-based AI generation service.
@@ -50,6 +57,8 @@ priv linear struct LiveSlot {
     forced_tool: str,
     forced_tool_idx: i64,
     next_tool_idx: u64,
+    opened_ns: u64,
+    first_token_ms: u64,
     sse: http.SseParser,
     framer: std.json.Framer,
     chunk_buf: Vec<u8>,
@@ -70,6 +79,7 @@ priv linear struct LiveSlotEntry {
 priv fn new_live_slot(
     provider: ProviderKind,
     forced_tool: str,
+    opened_ns: u64,
     move body: http.BodyHandle,
 ) -> LiveSlot {
     LiveSlot {
@@ -78,6 +88,8 @@ priv fn new_live_slot(
         forced_tool: forced_tool.clone(),
         forced_tool_idx: -1i64,
         next_tool_idx: 0u64,
+        opened_ns,
+        first_token_ms: 0u64,
         sse: http.SseParser.new(),
         framer: std.json.Framer.new(),
         chunk_buf: [],
@@ -164,6 +176,7 @@ priv fn live_insert_slot(
     store: view std.sync.Shared<std.sync.Mutex<LiveState>>,
     provider: ProviderKind,
     forced_tool: str,
+    opened_ns: u64,
     move body: http.BodyHandle,
 ) -> StreamHandle needs { http.Client } {
     let (issuer, idx, gen, leftover) = std.sync.Shared.with_mutex<LiveState, (u64, u64, u64, Option<LiveSlot>)>(
@@ -171,7 +184,7 @@ priv fn live_insert_slot(
         |mut st: LiveState| -> (u64, u64, u64, Option<LiveSlot>) {
             let gen = st.next_gen
             st.next_gen += 1u64
-            let slot = new_live_slot(provider, forced_tool, move body)
+            let slot = new_live_slot(provider, forced_tool, opened_ns, move body)
             for i in 0..st.slots.len() {
                 if !st.slots[i].live && !st.slots[i].in_use {
                     st.slots[i].live = true
@@ -534,9 +547,8 @@ priv fn merge_headers(base: Vec<(str, str)>, extra: Vec<(str, str)>) -> Vec<(str
     out
 }
 
-priv fn is_param_rejected(lower: str, name: str) -> bool {
-    lower.contains(name) && (
-        lower.contains("unsupported")
+priv fn has_rejection_phrase(lower: str) -> bool {
+    lower.contains("unsupported")
         || lower.contains("not supported")
         || lower.contains("does not support")
         || lower.contains("unrecognized")
@@ -545,24 +557,51 @@ priv fn is_param_rejected(lower: str, name: str) -> bool {
         || lower.contains("not allowed")
         || lower.contains("extra_forbidden")
         || lower.contains("only the default")
-    )
+}
+
+priv fn is_param_rejected(lower: str, name: str) -> bool {
+    lower.contains(name) && has_rejection_phrase(lower)
+}
+
+priv fn param_matches(lower: str, name: str, require_phrase: bool) -> bool {
+    if require_phrase {
+        is_param_rejected(lower, name)
+    } else {
+        lower.contains(name)
+    }
+}
+
+priv fn extract_quirk_error_info(err: AiError) -> Option<(bool, str)> {
+    match err {
+        .Http { status, message, .. } => {
+            if status == 400u16 || status == 422u16 {
+                .Some((true, message.clone()))
+            } else if status >= 500u16 {
+                .Some((false, message.clone()))
+            } else {
+                .None
+            }
+        }
+        .StreamProtocol { message } => .Some((false, message.clone())),
+        _ => .None
+    }
+}
+
+priv fn mentions_schema_param(lower: str) -> bool {
+    lower.contains("json_schema")
+        || lower.contains("response_format")
+        || lower.contains("responseschema")
+        || lower.contains("response_schema")
+        || lower.contains("structured_output")
 }
 
 priv fn is_schema_rejection_error(err: AiError) -> bool {
-    match err {
-        .Http { status, message, .. } => {
-            if status != 400u16 && status != 422u16 {
-                return false
-            }
-            let lower = lower_ascii(message)
-            lower.contains("json_schema")
-                || lower.contains("response_format")
-                || lower.contains("responseschema")
-                || lower.contains("response_schema")
-                || lower.contains("structured_output")
-        }
-        _ => false
+    let .Some((memoize, message)) = extract_quirk_error_info(err) else { return false }
+    let lower = lower_ascii(message)
+    if !mentions_schema_param(lower) {
+        return false
     }
+    memoize || has_rejection_phrase(lower)
 }
 
 priv fn model_memo_key(model: Model, model_id: str) -> str {
@@ -646,45 +685,61 @@ priv fn detect_quirk_adaptation(
     req: GenerateRequest,
     current: ModelQuirks,
     stream: bool,
-) -> Option<ModelQuirks> {
-    let .Http { status, message, .. } = err else { return .None }
-    if status != 400u16 && status != 422u16 {
-        return .None
-    }
+) -> Option<(ModelQuirks, bool)> {
+    let .Some((memoize, message)) = extract_quirk_error_info(err) else { return .None }
     let lower = lower_ascii(message)
+    let require_phrase = !memoize
     if !current.no_cache_fields
         && (!req.prompt_cache_key.trim().is_empty() || !req.prompt_cache_retention.trim().is_empty())
-        && (lower.contains("prompt_cache_key") || lower.contains("prompt_cache_retention"))
+        && (param_matches(lower, "prompt_cache_key", require_phrase)
+            || param_matches(lower, "prompt_cache_retention", require_phrase))
     {
-        return .Some(ModelQuirks { no_cache_fields: true })
+        return .Some((ModelQuirks { no_cache_fields: true }, memoize))
     }
-    if stream && !current.no_stream_options && lower.contains("stream_options") {
-        return .Some(ModelQuirks { no_stream_options: true })
+    if stream && !current.no_stream_options && param_matches(lower, "stream_options", require_phrase) {
+        return .Some((ModelQuirks { no_stream_options: true }, memoize))
     }
     if !current.use_max_completion_tokens
         && req.max_tokens.is_some()
-        && (lower.contains("max_completion_tokens") || is_param_rejected(lower, "max_tokens"))
+        && (param_matches(lower, "max_completion_tokens", require_phrase) || is_param_rejected(lower, "max_tokens"))
     {
-        return .Some(ModelQuirks { use_max_completion_tokens: true })
+        return .Some((ModelQuirks { use_max_completion_tokens: true }, memoize))
     }
     if !current.no_temperature && req.temperature.is_some() && is_param_rejected(lower, "temperature") {
-        return .Some(ModelQuirks { no_temperature: true })
+        return .Some((ModelQuirks { no_temperature: true }, memoize))
     }
     if !current.no_reasoning_effort
         && !req.reasoning_effort.trim().is_empty()
         && is_param_rejected(lower, "reasoning_effort")
     {
-        return .Some(ModelQuirks { no_reasoning_effort: true })
+        return .Some((ModelQuirks { no_reasoning_effort: true }, memoize))
     }
     if (req.schema_fallback || req.json_mode) && is_schema_rejection_error(err) {
         if req.response_schema.is_some() && !current.no_json_schema {
-            return .Some(ModelQuirks { no_json_schema: true })
+            return .Some((ModelQuirks { no_json_schema: true }, memoize))
         }
         if req.json_mode && req.response_schema.is_none() && !current.no_json_mode {
-            return .Some(ModelQuirks { no_json_mode: true })
+            return .Some((ModelQuirks { no_json_mode: true }, memoize))
         }
     }
     .None
+}
+
+priv fn is_first_token_event(ev: StreamEvent) -> bool {
+    match ev {
+        .TextDelta(t) => !t.is_empty()
+        .ReasoningDelta(r) => !r.is_empty()
+        .ToolCallDelta { .. } => true
+        _ => false
+    }
+}
+
+priv fn compute_ttft_ms(opened_ns: u64, now_ns: u64) -> u64 {
+    if now_ns < opened_ns {
+        return 0u64
+    }
+    let ms = (now_ns - opened_ns) / 1_000_000u64
+    if ms == 0u64 { 1u64 } else { ms }
 }
 
 /// Fail with `AiError.ReasoningBudgetExhausted` when generation hits `Length` with empty text
@@ -759,6 +814,7 @@ priv fn live_open_stream_once(
     headers: Vec<(str, str)>,
     timeouts: aiconnect.transport.TimeoutConfig,
     quirks: ModelQuirks,
+    opened_ns: u64,
 ) -> StreamHandle needs { http.Client, std.sys.Clock } fails { AiError } {
     let (url, body, forced_tool) = encode_provider_request(model, model_id, req, true, quirks)
     let (opened, _) = aiconnect.transport.open_stream_with_retry_cfg(
@@ -773,7 +829,7 @@ priv fn live_open_stream_once(
         model.max_retry_ms,
     )?
     let (_, _, bh) = http.OpenedResponse.into_parts(move opened)
-    live_insert_slot(store, model.provider, forced_tool, move bh)
+    live_insert_slot(store, model.provider, forced_tool, opened_ns, move bh)
 }
 
 priv struct PreparedLiveCall {
@@ -825,8 +881,10 @@ pub layer Ai.Live: Ai needs { http.Client, std.sys.Clock } {
                 }
                 .Err(err) => {
                     if adaptations < MAX_QUIRK_ADAPTATIONS {
-                        if detect_quirk_adaptation(err, current_req, current_quirks, false) is .Some(patch) {
-                            live_merge_quirks(store, prep.memo_key, patch)
+                        if detect_quirk_adaptation(err, current_req, current_quirks, false) is .Some((patch, memoize)) {
+                            if memoize {
+                                live_merge_quirks(store, prep.memo_key, patch)
+                            }
                             current_quirks = merge_quirks(current_quirks, patch)
                             current_req = apply_quirks_to_request(current_req, current_quirks)
                             adaptations += 1u64
@@ -841,16 +899,19 @@ pub layer Ai.Live: Ai needs { http.Client, std.sys.Clock } {
 
     fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
         let prep = prepare_live_call(store, model, req, true)?
+        let opened_ns = std.sys.Clock.now()
         let current_quirks = prep.quirks
         let current_req = prep.req
         let adaptations: u64 = 0u64
         loop {
-            match try live_open_stream_once(store, model, current_req, prep.model_id, prep.headers, prep.timeouts, current_quirks) {
+            match try live_open_stream_once(store, model, current_req, prep.model_id, prep.headers, prep.timeouts, current_quirks, opened_ns) {
                 .Ok(h) => return move h
                 .Err(err) => {
                     if adaptations < MAX_QUIRK_ADAPTATIONS {
-                        if detect_quirk_adaptation(err, current_req, current_quirks, true) is .Some(patch) {
-                            live_merge_quirks(store, prep.memo_key, patch)
+                        if detect_quirk_adaptation(err, current_req, current_quirks, true) is .Some((patch, memoize)) {
+                            if memoize {
+                                live_merge_quirks(store, prep.memo_key, patch)
+                            }
                             current_quirks = merge_quirks(current_quirks, patch)
                             current_req = apply_quirks_to_request(current_req, current_quirks)
                             adaptations += 1u64
@@ -872,7 +933,20 @@ pub layer Ai.Live: Ai needs { http.Client, std.sys.Clock } {
             fail AiError.InvalidRequest { message: "stream handle is closed or belongs to another Ai.Live instance" }
         }
         let res = try live_next_event_slot(mut slot)
+        let stamped_ms = slot.first_token_ms
+        if res is .Ok(.Some(ev)) {
+            if stamped_ms == 0u64 && is_first_token_event(ev) {
+                let ms = compute_ttft_ms(slot.opened_ns, std.sys.Clock.now())
+                if ms > 0u64 {
+                    slot.first_token_ms = ms
+                    stamped_ms = ms
+                }
+            }
+        }
         live_checkin_slot(store, handle.slot, move slot)
+        if handle.ttft_ms == 0u64 && stamped_ms > 0u64 {
+            handle.ttft_ms = stamped_ms
+        }
         res?
     }
 
