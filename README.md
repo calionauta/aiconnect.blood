@@ -4,7 +4,7 @@
 >
 > Ship reliable LLM integrations without framework bloat or extra package grants: compile-time `@derive(std.JsonSchema)` output with automatic 1-shot diagnostic repair, real chunk-by-chunk cancelable streaming, multi-step tool loops with human-in-the-loop pause, semantic decision triage, and composable `service`/`layer` middleware (`Ai.Fallback`, `Ai.Log`, and 100% offline `Ai.Stub`).
 
-`Version: v0.4.0` · `Blood: 0.0.25` · `Deps: http only (zero extra grants)` · `Tests: 100% offline` · `License: MIT`
+`Version: v0.4.1` · `Blood: 0.0.25` · `Deps: http only (zero extra grants)` · `Tests: 100% offline` · `License: MIT`
 
 ---
 
@@ -54,7 +54,7 @@ Add `aiconnect` to your `package.blood`. **No additional `Grant` entries are nee
 ```blood
 Dep {
     name: "aiconnect"
-    source: .Git { url: "https://github.com/calionauta/aiconnect.blood.git", tag: "v0.4.0" }
+    source: .Git { url: "https://github.com/calionauta/aiconnect.blood.git", tag: "v0.4.1" }
 }
 ```
 
@@ -97,9 +97,10 @@ Quick reference for humans and coding agents:
 | `generate_object<T: std.Json + std.JsonSchema>(model, req)` | Native schema + 1-shot diagnostic repair | `{ aiconnect.Ai }` | `{ AiError }` |
 | `run_tools(model, req, max_steps, on_tool)` | Multi-step loop with `ToolOutcome.Pause` | `{ aiconnect.Ai }` | `{ AiError }` |
 | `decide(primary, fallback, state_json, questions)` | 5-protocol semantic triage (combines primary + fallback error messages) | `{ http.Client, std.sys.Clock }` | `{ AiError }` |
-| `decide_with_breaker(breaker, primary, fallback, state_json, questions)` | Circuit-breaker-guarded semantic triage | `{ http.Client, std.sys.Clock }` | `{ AiError }` |
+| `decide_with_breaker(breaker, primary, fallback, state_json, questions)` | Circuit-breaker-guarded semantic triage (delegates to `decide_with_breakers`) | `{ http.Client, std.sys.Clock }` | `{ AiError }` |
+| `decide_with_breakers(primary_breaker, move fallback_breaker, primary, fallback, state_json, questions)` | Dual-breaker-guarded semantic triage (pass `.None` or `.Some(CircuitBreaker.share(fb))`; fails fast with `ProviderUnavailable` when both are open) | `{ http.Client, std.sys.Clock }` | `{ AiError }` |
 | `google.cached_contents_endpoint / create_cached_content / delete_cached_content` | Explicit Gemini context caching CRUD (`delete_cached_content` needs `{ http.Client }` only) | `{ http.Client, std.sys.Clock }` / `{ http.Client }` | `{ AiError }` |
-| `CircuitBreaker.new / share / release / allow / record_success / record_failure / is_open` | Thread-safe `Closed`/`Open`/`HalfOpen` breaker | — | — |
+| `CircuitBreaker.new / share / release / allow / record_success / record_failure / reset / is_open` | Thread-safe `Closed`/`Open`/`HalfOpen` breaker | — | — |
 | `normalize_tool_messages(msgs)` | Orphan tool-call repair & turn merging | — | — |
 
 ---
@@ -126,7 +127,7 @@ flowchart TB
 | Provider | Enum | Wire format | API key env var(s) | Base URL env var | Notes |
 | --- | --- | --- | --- | --- | --- |
 | OpenAI | `.OpenAI` | `/v1/chat/completions` (SSE) | `OPENAI_API_KEY` | `OPENAI_BASE_URL` | Auto-sets `max_completion_tokens` & disables `temperature` for `o1`/`o3`/`o4`/`gpt-5` (and suppresses `temperature` when `reasoning_effort` is active); sends `stream_options.include_usage`, `prompt_cache_key`, and opt-in `prompt_cache_retention`; decodes `prompt_cache_hit_tokens` (DeepSeek) and `cache_creation_input_tokens` |
-| Anthropic | `.Anthropic` | `/v1/messages` (SSE) | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` | Preserves `thinking.signature` (emits `.ReasoningSignatureDelta`) for replay; `"none"`/`"off"` disables thinking; supports `prompt_caching` (`cache_control`, optional `prompt_cache_ttl: "1h"`, last `tools` entry) & `prompt_caching_system_only`; schema via forced tool (automatically falls back to plain JSON system instruction when thinking is enabled) |
+| Anthropic | `.Anthropic` | `/v1/messages` (SSE) | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` | Preserves `thinking.signature` (emits `.ReasoningSignatureDelta`) for replay; `"none"`/`"off"` disables thinking; supports `prompt_caching` (`cache_control`, optional `prompt_cache_ttl: "1h"`, last `tools` entry, and dual-breakpoint multi-turn caching on the penultimate cacheable non-system message plus last user/tool message within the 4-breakpoint limit) & `prompt_caching_system_only`; schema via forced tool (automatically falls back to plain JSON system instruction when thinking is enabled) |
 | Google Gemini | `.Google` | `generateContent` / `streamGenerateContent?alt=sse` | `GEMINI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY` | `GEMINI_BASE_URL`, `GOOGLE_GENERATIVE_AI_BASE_URL` | Uses `thinkingBudget` on `gemini-2.5*` and `thinkingLevel` on `gemini-3*`; supports explicit caching (`cachedContent`, `create_cached_content`, `delete_cached_content`, `cachedContentTokenCount`); maps `blockReason` → `GenerationBlocked`; strips unsupported keywords from `responseSchema`; separates `thought: true` parts; `ImageBase64` only |
 | OpenRouter | `.OpenRouter` | OpenAI-compatible `/api/v1/chat/completions` | `OPENROUTER_API_KEY` | `OPENROUTER_BASE_URL` | `Model.from_env("openrouter/openai/gpt-4o-mini")` preserves nested `'/'` in model ID |
 | Ollama | `.Ollama` | Native `/api/chat` (NDJSON) | *(none required)* | `OLLAMA_HOST` | Defaults to `http://127.0.0.1:11434`; supports `think` from `reasoning_effort`; native JSON Schema in `format`; `ImageBase64` only |
@@ -174,7 +175,7 @@ let req = aiconnect.GenerateRequest.from_messages([
     .with_prompt_cache_key("sys-v1")       // forwarded on OpenAI / Compat gateways
     .with_prompt_cache_retention("24h")    // opt-in only: emitted on OpenAI-family only when non-empty
     .with_cached_content("cachedContents/abc") // Gemini explicit cachedContent reference
-    .with_schema_fallback(true)            // retry once with json_mode on HTTP 400 rejecting schema fields
+    .with_schema_fallback(true)            // retry once with json_mode on HTTP 400/422 schema rejection; Ai.Live memoizes rejected (provider, base_url, model) keys
     .with_header("X-Trace-Id", "req-123")  // per-request header merged with Model.default_headers
 
 let resp = aiconnect.generate_text(anthropic_model, req)?
@@ -221,7 +222,7 @@ let (card, resp) = aiconnect.generate_object<NarrativeCard>(
 
 - Sends native schemas to **OpenAI** (`json_schema`, normalizes `additionalProperties: false`, inlines `$ref`, handles `nullable: true`, and sets `strict: true` when all fields are required and `additionalProperties: false`), **Anthropic** (forced tool unwrapping, including streamed tool calls), **Google Gemini** (`responseSchema`), and **Ollama** (`format`).
 - Stops immediately with `AiError.GenerationBlocked` on `ContentFilter`, `Length`, or Gemini `blockReason` (zero wasted repair call).
-- Strips markdown code fences and runs a 1-shot diagnostic repair retry embedding the exact `std.json.Bad` error (or your custom `.with_repair_prompt(...)`).
+- Strips markdown code fences and runs a 1-shot diagnostic repair retry embedding the exact `std.json.Bad` error (or your custom `.with_repair_prompt(...)`). When `prompt_caching` is enabled, the repair request automatically disables `prompt_caching_system_only` so it reuses the Turn-1 prompt and assistant reply prefix.
 
 ### 5. Typed Tools, Auto Loop & Human-in-the-Loop Pause
 

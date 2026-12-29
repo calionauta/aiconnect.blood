@@ -26,11 +26,7 @@ pub fn cached_contents_endpoint(base_url: str, name: str = "") -> str {
     "${base}/cachedContents/${trimmed}"
 }
 
-/// Create an explicit Gemini cached content resource and return its metadata.
-pub fn create_cached_content(
-    model: aiconnect.Model,
-    spec: aiconnect.CachedContentSpec,
-) -> aiconnect.CachedContentInfo needs { http.Client, std.sys.Clock } fails { aiconnect.AiError } {
+priv fn require_google_cached_content_model(model: aiconnect.Model) -> () fails { aiconnect.AiError } {
     aiconnect.validate_model(model)?
     if model.provider != .Google {
         fail aiconnect.AiError.Unsupported {
@@ -39,6 +35,14 @@ pub fn create_cached_content(
             capability: "cached_content",
         }
     }
+}
+
+/// Create an explicit Gemini cached content resource and return its metadata.
+pub fn create_cached_content(
+    model: aiconnect.Model,
+    spec: aiconnect.CachedContentSpec,
+) -> aiconnect.CachedContentInfo needs { http.Client, std.sys.Clock } fails { aiconnect.AiError } {
+    require_google_cached_content_model(model)?
     let raw_model = if !spec.model.trim().is_empty() {
         spec.model.trim().clone()
     } else {
@@ -113,14 +117,7 @@ pub fn delete_cached_content(
     model: aiconnect.Model,
     name: str,
 ) -> () needs { http.Client } fails { aiconnect.AiError } {
-    aiconnect.validate_model(model)?
-    if model.provider != .Google {
-        fail aiconnect.AiError.Unsupported {
-            provider: aiconnect.ProviderKind.as_str(model.provider),
-            model: model.model.clone(),
-            capability: "cached_content",
-        }
-    }
+    require_google_cached_content_model(model)?
     if name.trim().is_empty() {
         fail aiconnect.AiError.InvalidRequest { message: "cached_content name is required" }
     }

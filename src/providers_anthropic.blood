@@ -62,6 +62,9 @@ pub fn encode_request(
     } else {
         ""
     }
+    let has_sys_bp = use_cache && (!req.system.trim().is_empty() || !schema_fallback_instruction.is_empty())
+    let has_tools_bp = use_cache && (use_tool_trick || !req.tools.is_empty())
+    let base_bps = (if has_sys_bp { 1u64 } else { 0u64 }) + (if has_tools_bp { 1u64 } else { 0u64 })
 
     let w = std.json.Writer.new()
     w.begin_object()
@@ -73,34 +76,71 @@ pub fn encode_request(
     if !req.system.trim().is_empty() || !schema_fallback_instruction.is_empty() {
         write_system_field(mut w, req.system, schema_fallback_instruction, use_cache, cache_ttl)
     }
+    write_thinking_or_temp(mut w, thinking_enabled, budget, req.temperature, caps.temperature)
+    if !req.stop_sequences.is_empty() {
+        aiconnect.json.write_str_array_field(mut w, "stop_sequences", req.stop_sequences)
+    }
+    write_messages_field(mut w, msgs, cache_messages, base_bps, cache_ttl)
+    write_tools_and_choice(mut w, req, use_tool_trick, use_cache, cache_ttl)
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_thinking_or_temp(
+    mut w: std.json.Writer,
+    thinking_enabled: bool,
+    budget: u64,
+    temperature: Option<f64>,
+    supports_temp: bool,
+) {
     if thinking_enabled {
         w.key("thinking")
         w.begin_object()
         w.field_str("type", "enabled")
         w.field_u64("budget_tokens", budget)
         w.end_object()
-    } else if req.temperature is .Some(t) {
-        if caps.temperature {
+    } else if supports_temp {
+        if temperature is .Some(t) {
             w.field_f64("temperature", t)
         }
     }
-    if !req.stop_sequences.is_empty() {
-        aiconnect.json.write_str_array_field(mut w, "stop_sequences", req.stop_sequences)
-    }
+}
 
+priv fn resolve_message_cache_breakpoints(
+    msgs: Vec<aiconnect.Message>,
+    cache_messages: bool,
+    base_bps: u64,
+) -> (i64, i64) {
+    if !cache_messages || base_bps >= 4u64 {
+        return (-1i64, -1i64)
+    }
+    let last_user_idx = find_last_user_idx(msgs)
+    let prev_cache_idx = if last_user_idx >= 0i64 && (base_bps + 1u64) < 4u64 {
+        find_prev_cache_idx(msgs, last_user_idx)
+    } else {
+        -1i64
+    }
+    (last_user_idx, prev_cache_idx)
+}
+
+priv fn write_messages_field(
+    mut w: std.json.Writer,
+    msgs: Vec<aiconnect.Message>,
+    cache_messages: bool,
+    base_bps: u64,
+    cache_ttl: str,
+) {
+    let (last_user_idx, prev_cache_idx) = resolve_message_cache_breakpoints(msgs, cache_messages, base_bps)
     w.key("messages")
     w.begin_array()
-    let last_user_idx = if cache_messages { find_last_user_idx(msgs) } else { -1i64 }
     for i in 0..msgs.len() {
         let m = msgs[i]
         if m.role == .System { continue }
-        encode_message(mut w, m, cache_messages && i.to_i64() == last_user_idx, cache_ttl)
+        let idx = i.to_i64()
+        let mark_cache = cache_messages && (idx == last_user_idx || idx == prev_cache_idx)
+        encode_message(mut w, m, mark_cache, cache_ttl)
     }
     w.end_array()
-
-    write_tools_and_choice(mut w, req, use_tool_trick, use_cache, cache_ttl)
-    w.end_object()
-    w.finish()
 }
 
 priv fn find_last_user_idx(msgs: Vec<aiconnect.Message>) -> i64 {
@@ -111,6 +151,28 @@ priv fn find_last_user_idx(msgs: Vec<aiconnect.Message>) -> i64 {
         }
     }
     last_user_idx
+}
+
+priv fn is_cacheable_part(part: aiconnect.ContentPart) -> bool {
+    match part {
+        .Text(_) | .ImageBase64 { .. } | .ImageUrl { .. } | .ToolResult { .. } => true
+        .Reasoning { .. } | .ToolCall(_) => false
+    }
+}
+
+priv fn find_prev_cache_idx(msgs: Vec<aiconnect.Message>, last_user_idx: i64) -> i64 {
+    if last_user_idx <= 0i64 {
+        return -1i64
+    }
+    let idx = last_user_idx - 1i64
+    while idx >= 0i64 {
+        let m = msgs[idx.to_u64()]
+        if m.role != .System && !m.parts.is_empty() && is_cacheable_part(m.parts[m.parts.len() - 1]) {
+            return idx
+        }
+        idx -= 1i64
+    }
+    -1i64
 }
 
 priv fn write_system_field(
