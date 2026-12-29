@@ -4,7 +4,7 @@
 >
 > Ship reliable LLM integrations without framework bloat or extra package grants: compile-time `@derive(std.JsonSchema)` output with automatic 1-shot diagnostic repair, real chunk-by-chunk cancelable streaming, multi-step tool loops with human-in-the-loop pause, semantic decision triage, and composable `service`/`layer` middleware (`Ai.Fallback`, `Ai.Log`, and 100% offline `Ai.Stub`).
 
-`Version: v0.4.1` · `Blood: 0.0.25` · `Deps: http only (zero extra grants)` · `Tests: 100% offline` · `License: MIT`
+`Version: v0.5.0` · `Blood: 0.0.25` · `Deps: http only (zero extra grants)` · `Tests: 100% offline` · `License: MIT`
 
 ---
 
@@ -42,7 +42,7 @@ Everything needed to run multi-provider LLM features in production Blood applica
 | Real streaming (`http.Client.open` + `http.SseParser` + `std.json.Framer`) | Dev UIs, HTTP flow servers, or reflection servers |
 | Compile-time JSON Schema via `@derive(std.JsonSchema)` + 1-shot diagnostic repair | Vector DBs, retrievers, evaluators, or workflow engines *(use `dag.blood`)* |
 | Auto tool loop (`run_tools`) with `ToolOutcome.Pause` interrupts & orphan repair | Image/video/voice synthesis or embedded MCP clients |
-| Composable Blood `shareable service Ai` (`Live`, `Fallback`, `Log`, `Stub`) | Partial JSON object streaming or 10 separate lifecycle hook arrays |
+| Composable Blood `shareable service Ai` (`Live`, `CircuitBreaker`, `Fallback`, `FallbackChain`, `Log`, `Stub`) | Partial JSON object streaming or 10 separate lifecycle hook arrays |
 | Multi-protocol semantic triage (`decide`) with bounded backoff & fallback | External runtime dependencies beyond Blood's `pkg/http` |
 
 ---
@@ -54,7 +54,7 @@ Add `aiconnect` to your `package.blood`. **No additional `Grant` entries are nee
 ```blood
 Dep {
     name: "aiconnect"
-    source: .Git { url: "https://github.com/calionauta/aiconnect.blood.git", tag: "v0.4.1" }
+    source: .Git { url: "https://github.com/calionauta/aiconnect.blood.git", tag: "v0.5.0" }
 }
 ```
 
@@ -99,8 +99,12 @@ Quick reference for humans and coding agents:
 | `decide(primary, fallback, state_json, questions)` | 5-protocol semantic triage (combines primary + fallback error messages) | `{ http.Client, std.sys.Clock }` | `{ AiError }` |
 | `decide_with_breaker(breaker, primary, fallback, state_json, questions)` | Circuit-breaker-guarded semantic triage (delegates to `decide_with_breakers`) | `{ http.Client, std.sys.Clock }` | `{ AiError }` |
 | `decide_with_breakers(primary_breaker, move fallback_breaker, primary, fallback, state_json, questions)` | Dual-breaker-guarded semantic triage (pass `.None` or `.Some(CircuitBreaker.share(fb))`; fails fast with `ProviderUnavailable` when both are open) | `{ http.Client, std.sys.Clock }` | `{ AiError }` |
+| `decide_with_shared_breakers(primary_breaker, move fallback_breaker, primary, fallback, state_json, questions)` | Same dual-breaker triage using `SharedCircuitBreaker` handles (pass `.None` or `.Some(SharedCircuitBreaker.share(fb))`; releases `fallback_breaker` on exit) | `{ http.Client, std.sys.Clock }` | `{ AiError }` |
 | `google.cached_contents_endpoint / create_cached_content / delete_cached_content` | Explicit Gemini context caching CRUD (`delete_cached_content` needs `{ http.Client }` only) | `{ http.Client, std.sys.Clock }` / `{ http.Client }` | `{ AiError }` |
-| `CircuitBreaker.new / share / release / allow / record_success / record_failure / reset / is_open` | Thread-safe `Closed`/`Open`/`HalfOpen` breaker | — | — |
+| `CircuitBreaker.new / share / release / allow / record_success / record_failure / reset / is_open` | Thread-safe linear `Closed`/`Open`/`HalfOpen` breaker | — | — |
+| `SharedCircuitBreaker.new / share / release / allow / record_success / record_failure / reset / is_open` | Shareable `Closed`/`Open`/`HalfOpen` breaker wrapping `Shared<Mutex<...>>` (implicitly linear in Blood 0.0.25; release via `defer`) | — | — |
+| `Ai.FallbackChain(backups, cfg)` | Ordered multi-model failover with per-target breakers and pre-first-token stream failover | `{ Ai, std.sys.Clock }` | `{ AiError }` |
+| `openai.encode_request_with_options(model, caps, req, opts)` | OpenAI encoder accepting `EncodeOptions { stream, omit_stream_options }` | — | — |
 | `normalize_tool_messages(msgs)` | Orphan tool-call repair & turn merging | — | — |
 
 ---
@@ -222,7 +226,7 @@ let (card, resp) = aiconnect.generate_object<NarrativeCard>(
 
 - Sends native schemas to **OpenAI** (`json_schema`, normalizes `additionalProperties: false`, inlines `$ref`, handles `nullable: true`, and sets `strict: true` when all fields are required and `additionalProperties: false`), **Anthropic** (forced tool unwrapping, including streamed tool calls), **Google Gemini** (`responseSchema`), and **Ollama** (`format`).
 - Stops immediately with `AiError.GenerationBlocked` on `ContentFilter`, `Length`, or Gemini `blockReason` (zero wasted repair call).
-- Strips markdown code fences and runs a 1-shot diagnostic repair retry embedding the exact `std.json.Bad` error (or your custom `.with_repair_prompt(...)`). When `prompt_caching` is enabled, the repair request automatically disables `prompt_caching_system_only` so it reuses the Turn-1 prompt and assistant reply prefix.
+- Strips `<think>...</think>` / `<thought>...</thought>` blocks (case-insensitive, including unclosed blocks) and markdown code fences before extracting JSON payloads, then runs a 1-shot diagnostic repair retry embedding the exact `std.json.Bad` error (or your custom `.with_repair_prompt(...)`). When `prompt_caching` is enabled, the repair request automatically disables `prompt_caching_system_only` so it reuses the Turn-1 prompt and assistant reply prefix.
 
 ### 5. Typed Tools, Auto Loop & Human-in-the-Loop Pause
 
@@ -245,7 +249,7 @@ let resp = aiconnect.run_tools(model, req, 4, |call| {
 // When paused: resp.finish_reason == .Paused, resp.paused_reason, resp.tool_calls, resp.response_messages
 ```
 
-### 6. Composable Middleware (`Ai.CircuitBreaker`, `Ai.Fallback`, `Ai.Log`)
+### 6. Composable Middleware (`Ai.CircuitBreaker`, `Ai.Fallback`, `Ai.FallbackChain`, `Ai.Log`)
 
 Stack layers left-to-right in a single flat `provide { ... }` block (just like `http.Client`):
 
@@ -257,14 +261,18 @@ let breaker = aiconnect.CircuitBreaker.new(aiconnect.CircuitBreakerConfig {
 provide {
     http.Client.Live,
     std.sys.Clock.Live,
-    aiconnect.Ai.Live,
+    aiconnect.Ai.Live,                   // runtime quirk negotiation & memoization per (provider, base_url, model)
     aiconnect.Ai.CircuitBreaker(move breaker, .Some(backup_model)), // 0ms short-circuit when open (or ProviderUnavailable when .None)
-    aiconnect.Ai.Fallback(backup_model), // adapts request flags (clears cached_content & non-OpenAI prompt_cache_retention)
+    aiconnect.Ai.Fallback(backup_model), // unary + pre-first-token stream failover; adapts flags for backup
+    aiconnect.Ai.FallbackChain([backup_a, backup_b], aiconnect.CircuitBreakerConfig { failure_threshold: 2, open_duration_ms: 30_000 }),
     aiconnect.Ai.Log,                    // emits aiconnect.generate & aiconnect.stream.done (ttft_ms, duration_ms, tokens, used_fallback)
 } {
     let resp = aiconnect.generate_text(primary_model, req)?
 }
 ```
+
+- **Runtime capability discovery (`Ai.Live`):** On deterministic HTTP `400`/`422` parameter rejections, `Ai.Live` learns and memoizes per-`(provider, base_url, model)` quirks (`no_cache_fields`, `no_json_schema`, `no_json_mode`, `use_max_completion_tokens`, `no_temperature`, `no_reasoning_effort`, `no_stream_options`), retries up to 3 distinct adaptations, and applies learned quirks before sending Turn 2..N (0 retries).
+- **Pre-first-token stream failover:** `Ai.Fallback`, `Ai.CircuitBreaker`, and `Ai.FallbackChain` peek the first `StreamEvent` on `open_stream`, buffer it on `StreamHandle`, and transparently close the dead handle and fail over if the first event fails with a fallback-eligible error or yields `.Error(...)`.
 
 ### 7. Semantic Decision Triage (`decide`)
 
@@ -298,7 +306,8 @@ For `OpenAIJson`, default prompts are in English; static `QUESTIONS:` are emitte
 | `StreamProtocol` | Malformed SSE/NDJSON frame or inline stream error | No | Yes |
 | `InvalidResponse` | Missing/empty choices/candidates or invalid JSON envelope | No | No *(unless `fallback_on_decode_error` in `decide`)* |
 | `DecodeFailed` | `generate_object<T>` still failed `std.json.decode<T>` after 1-shot repair | No | No *(unless `fallback_on_decode_error` in `decide`)* |
-| `ProviderUnavailable` | `CircuitBreaker` is open and no backup model/config was supplied | No | Yes |
+| `ProviderUnavailable` | `CircuitBreaker` / `FallbackChain` is open and no target succeeded | No | Yes |
+| `ReasoningBudgetExhausted` | Generation hit `FinishReason.Length` with empty text after emitting reasoning content or consuming reasoning tokens | No | Yes |
 
 ---
 

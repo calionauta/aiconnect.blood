@@ -154,6 +154,21 @@ pub fn breaker_config(cb: CircuitBreaker) -> CircuitBreakerConfig {
     cb.cfg
 }
 
+/// Borrow the underlying shared mutex handle from a `CircuitBreaker`.
+pub fn breaker_state(cb: CircuitBreaker) -> view std.sync.Shared<std.sync.Mutex<CircuitBreakerState>> {
+    cb.state
+}
+
+/// Return the immutable configuration of a `SharedCircuitBreaker`.
+pub fn shared_breaker_config(cb: SharedCircuitBreaker) -> CircuitBreakerConfig {
+    cb.cfg
+}
+
+/// Borrow the underlying shared mutex handle from a `SharedCircuitBreaker`.
+pub fn shared_breaker_state(cb: SharedCircuitBreaker) -> view std.sync.Shared<std.sync.Mutex<CircuitBreakerState>> {
+    cb.state
+}
+
 /// Extract the underlying shared mutex handle from a `CircuitBreaker`.
 pub fn breaker_into_state(move cb: CircuitBreaker) -> std.sync.Shared<std.sync.Mutex<CircuitBreakerState>> {
     let CircuitBreaker { state, .. } = move cb
@@ -195,12 +210,82 @@ pub fn CircuitBreaker.release_probe(cb: CircuitBreaker) {
 
 /// Return `true` when the breaker is currently `Open` and its cooldown has not yet elapsed at `now_ms`.
 pub fn CircuitBreaker.is_open(cb: CircuitBreaker, now_ms: u64) -> bool {
-    let open_duration_ms = cb.cfg.open_duration_ms
+    breaker_is_open_raw(cb.cfg, cb.state, now_ms)
+}
+
+/// Return `true` when raw breaker state is currently `Open` and its cooldown has not yet elapsed at `now_ms`.
+pub fn breaker_is_open_raw(
+    cfg: CircuitBreakerConfig,
+    state: view std.sync.Shared<std.sync.Mutex<CircuitBreakerState>>,
+    now_ms: u64,
+) -> bool {
+    let open_duration_ms = cfg.open_duration_ms
     std.sync.Shared.with_mutex<CircuitBreakerState, bool>(
-        cb.state,
+        state,
         |mut st: CircuitBreakerState| -> bool {
             let elapsed = now_ms >= st.opened_at_ms && (now_ms - st.opened_at_ms) >= open_duration_ms
             st.mode == .Open && !elapsed
         },
     )
+}
+
+/// Shareable circuit breaker handle wrapping `Shared<Mutex<CircuitBreakerState>>`.
+/// Because `std.sync.Shared` is linear in Blood 0.0.25, Blood enforces `linear_not_consumed`
+/// on values of this type (and structs containing it); call `release(move cb)` via `defer`.
+/// Use `share(cb)` to pass a temporary handle to `decide_with_shared_breakers` without moving the owner.
+pub struct SharedCircuitBreaker {
+    priv cfg: CircuitBreakerConfig,
+    priv state: std.sync.Shared<std.sync.Mutex<CircuitBreakerState>>,
+}
+
+/// Create a new closed `SharedCircuitBreaker` with the provided configuration.
+pub fn SharedCircuitBreaker.new(cfg: CircuitBreakerConfig) -> SharedCircuitBreaker {
+    SharedCircuitBreaker {
+        cfg,
+        state: std.sync.Shared.new_mutex<CircuitBreakerState>(CircuitBreakerState {}),
+    }
+}
+
+/// Return a handle sharing the same underlying circuit breaker state (increments atomic RC).
+pub fn SharedCircuitBreaker.share(cb: SharedCircuitBreaker) -> SharedCircuitBreaker {
+    SharedCircuitBreaker {
+        cfg: cb.cfg,
+        state: std.sync.Shared.share<std.sync.Mutex<CircuitBreakerState>>(cb.state),
+    }
+}
+
+/// Release this `SharedCircuitBreaker` handle (decrements atomic RC).
+pub fn SharedCircuitBreaker.release(move cb: SharedCircuitBreaker) {
+    let SharedCircuitBreaker { state, .. } = move cb
+    std.sync.Shared.release_mutex<CircuitBreakerState>(move state)
+}
+
+/// Return `true` if a request is permitted at `now_ms`, admitting a single `HalfOpen` probe when elapsed.
+pub fn SharedCircuitBreaker.allow(cb: SharedCircuitBreaker, now_ms: u64) -> bool {
+    breaker_allow_raw(cb.cfg, cb.state, now_ms)
+}
+
+/// Record a successful call, closing the circuit and clearing consecutive failures.
+pub fn SharedCircuitBreaker.record_success(cb: SharedCircuitBreaker) {
+    breaker_record_success_raw(cb.state)
+}
+
+/// Forcibly reset the circuit breaker to `Closed`.
+pub fn SharedCircuitBreaker.reset(cb: SharedCircuitBreaker) {
+    breaker_record_success_raw(cb.state)
+}
+
+/// Record a provider/transport failure, opening the circuit once `failure_threshold` is reached.
+pub fn SharedCircuitBreaker.record_failure(cb: SharedCircuitBreaker, now_ms: u64) {
+    breaker_record_failure_raw(cb.cfg, cb.state, now_ms)
+}
+
+/// Release an in-flight `HalfOpen` probe slot after a non-provider error without tripping the circuit.
+pub fn SharedCircuitBreaker.release_probe(cb: SharedCircuitBreaker) {
+    breaker_release_probe_raw(cb.state)
+}
+
+/// Return `true` when the breaker is currently `Open` and its cooldown has not yet elapsed at `now_ms`.
+pub fn SharedCircuitBreaker.is_open(cb: SharedCircuitBreaker, now_ms: u64) -> bool {
+    breaker_is_open_raw(cb.cfg, cb.state, now_ms)
 }

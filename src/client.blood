@@ -105,7 +105,7 @@ pub fn stream_text(
         finish = if !calls.is_empty() { .ToolCalls } else { .Stop }
     }
     let resp_msg = build_assistant_message(reasoning, text, calls, reasoning_sig)
-    GenerateResponse {
+    let resp = GenerateResponse {
         text,
         reasoning,
         tool_calls: calls,
@@ -118,6 +118,8 @@ pub fn stream_text(
         attempts: 1,
         steps: 1,
     }
+    check_reasoning_budget_exhausted(resp)?
+    move resp
 }
 
 /// Generate a typed JSON value using compile-time `@derive(std.JsonSchema)` schemas,
@@ -132,6 +134,7 @@ pub fn generate_object<T: std.Json + std.JsonSchema>(
     req.json_mode = true
 
     let resp = Ai.generate(model, req)?
+    check_reasoning_budget_exhausted(resp)?
     if resp.finish_reason == .ContentFilter || resp.finish_reason == .Length {
         fail AiError.GenerationBlocked { reason: resp.finish_reason, raw: resp.text }
     }
@@ -174,6 +177,7 @@ pub fn generate_object<T: std.Json + std.JsonSchema>(
         model_override: req.model_override.clone(),
     }
     let repaired = Ai.generate(model, repair_req)?
+    check_reasoning_budget_exhausted(repaired)?
     if repaired.finish_reason == .ContentFilter || repaired.finish_reason == .Length {
         fail AiError.GenerationBlocked { reason: repaired.finish_reason, raw: repaired.text }
     }
@@ -330,6 +334,46 @@ pub fn decide_with_breaker(
     decide_with_breakers(breaker, .None, primary, fallback, state_json, questions)?
 }
 
+/// Run semantic decision triage with independent `SharedCircuitBreaker` handles.
+/// Fails fast with `AiError.ProviderUnavailable` (zero HTTP calls) when both breakers are open.
+/// Pass `.None` or `.Some(SharedCircuitBreaker.share(fb))` for `fallback_breaker` (released on exit via `defer`).
+pub fn decide_with_shared_breakers(
+    primary_breaker: SharedCircuitBreaker,
+    move fallback_breaker: Option<SharedCircuitBreaker>,
+    primary: DecisionConfig,
+    fallback: Option<DecisionConfig>,
+    state_json: str,
+    questions: Vec<DecisionQuestion>,
+) -> DecisionResult needs { http.Client, std.sys.Clock } fails { AiError } {
+    defer match move fallback_breaker {
+        .Some(fb_cb) => SharedCircuitBreaker.release(move fb_cb)
+        .None => ()
+    }
+    if fallback_breaker is .Some(fb_cb) {
+        decide_with_raw_breakers(
+            shared_breaker_config(primary_breaker),
+            shared_breaker_state(primary_breaker),
+            .Some(shared_breaker_config(fb_cb)),
+            .Some(shared_breaker_state(fb_cb)),
+            primary,
+            fallback,
+            state_json,
+            questions,
+        )?
+    } else {
+        decide_with_raw_breakers(
+            shared_breaker_config(primary_breaker),
+            shared_breaker_state(primary_breaker),
+            .None,
+            .None,
+            primary,
+            fallback,
+            state_json,
+            questions,
+        )?
+    }
+}
+
 /// Run semantic decision triage with independent circuit breakers for both primary and fallback
 /// endpoints. Fails fast with `AiError.ProviderUnavailable` (zero HTTP calls) when both are open.
 /// Takes ownership of `fallback_breaker` (pass `.None` or `.Some(CircuitBreaker.share(fb))`) and releases it on exit.
@@ -345,11 +389,47 @@ pub fn decide_with_breakers(
         .Some(fb_cb) => CircuitBreaker.release(move fb_cb)
         .None => ()
     }
+    if fallback_breaker is .Some(fb_cb) {
+        decide_with_raw_breakers(
+            breaker_config(primary_breaker),
+            breaker_state(primary_breaker),
+            .Some(breaker_config(fb_cb)),
+            .Some(breaker_state(fb_cb)),
+            primary,
+            fallback,
+            state_json,
+            questions,
+        )?
+    } else {
+        decide_with_raw_breakers(
+            breaker_config(primary_breaker),
+            breaker_state(primary_breaker),
+            .None,
+            .None,
+            primary,
+            fallback,
+            state_json,
+            questions,
+        )?
+    }
+}
+
+priv fn decide_with_raw_breakers(
+    primary_cfg: CircuitBreakerConfig,
+    primary_state: view std.sync.Shared<std.sync.Mutex<CircuitBreakerState>>,
+    fallback_cfg: Option<CircuitBreakerConfig>,
+    fallback_state: Option<view std.sync.Shared<std.sync.Mutex<CircuitBreakerState>>>,
+    primary: DecisionConfig,
+    fallback: Option<DecisionConfig>,
+    state_json: str,
+    questions: Vec<DecisionQuestion>,
+) -> DecisionResult needs { http.Client, std.sys.Clock } fails { AiError } {
     let now_ms = std.sys.Clock.now() / 1_000_000u64
-    if !primary_breaker.allow(now_ms) {
+    if !breaker_allow_raw(primary_cfg, primary_state, now_ms) {
         match fallback {
-            .Some(fb) => return call_decision_fallback_guarded(
-                fallback_breaker,
+            .Some(fb) => return call_decision_fallback_raw(
+                fallback_cfg,
+                fallback_state,
                 fb,
                 state_json,
                 questions,
@@ -363,19 +443,20 @@ pub fn decide_with_breakers(
     }
     match call_decision_counted(primary, state_json, questions) {
         .Ok(res) => {
-            primary_breaker.record_success()
+            breaker_record_success_raw(primary_state)
             move res
         }
         .Err((primary_err, primary_attempts)) => {
             if AiError.is_fallback_eligible(primary_err) {
-                primary_breaker.record_failure(std.sys.Clock.now() / 1_000_000u64)
+                breaker_record_failure_raw(primary_cfg, primary_state, std.sys.Clock.now() / 1_000_000u64)
             } else {
-                primary_breaker.release_probe()
+                breaker_release_probe_raw(primary_state)
             }
             if fallback is .Some(fb) {
                 if is_decision_fallback_eligible(primary_err, primary.fallback_on_decode_error) {
-                    return call_decision_fallback_guarded(
-                        fallback_breaker,
+                    return call_decision_fallback_raw(
+                        fallback_cfg,
+                        fallback_state,
                         fb,
                         state_json,
                         questions,
@@ -389,8 +470,9 @@ pub fn decide_with_breakers(
     }
 }
 
-priv fn call_decision_fallback_guarded(
-    fallback_breaker: Option<CircuitBreaker>,
+priv fn call_decision_fallback_raw(
+    fallback_cfg: Option<CircuitBreakerConfig>,
+    fallback_state: Option<view std.sync.Shared<std.sync.Mutex<CircuitBreakerState>>>,
     fb: DecisionConfig,
     state_json: str,
     questions: Vec<DecisionQuestion>,
@@ -398,9 +480,9 @@ priv fn call_decision_fallback_guarded(
     primary_err: Option<AiError>,
 ) -> DecisionResult needs { http.Client, std.sys.Clock } fails { AiError } {
     let now_ms = std.sys.Clock.now() / 1_000_000u64
-    let fb_allowed = match fallback_breaker {
-        .Some(fb_cb) => fb_cb.allow(now_ms)
-        .None => true
+    let fb_allowed = match (fallback_cfg, fallback_state) {
+        (.Some(cfg), .Some(st)) => breaker_allow_raw(cfg, st, now_ms)
+        _ => true
     }
     if !fb_allowed {
         let fb_open_err = AiError.ProviderUnavailable {
@@ -415,8 +497,8 @@ priv fn call_decision_fallback_guarded(
     }
     match call_decision_counted(fb, state_json, questions) {
         .Ok(res) => {
-            if fallback_breaker is .Some(fb_cb) {
-                fb_cb.record_success()
+            if fallback_state is .Some(st) {
+                breaker_record_success_raw(st)
             }
             let out = move res
             out.used_fallback = true
@@ -424,12 +506,15 @@ priv fn call_decision_fallback_guarded(
             move out
         }
         .Err((fb_err, _)) => {
-            if fallback_breaker is .Some(fb_cb) {
-                if AiError.is_fallback_eligible(fb_err) {
-                    fb_cb.record_failure(std.sys.Clock.now() / 1_000_000u64)
-                } else {
-                    fb_cb.release_probe()
+            match (fallback_cfg, fallback_state) {
+                (.Some(cfg), .Some(st)) => {
+                    if AiError.is_fallback_eligible(fb_err) {
+                        breaker_record_failure_raw(cfg, st, std.sys.Clock.now() / 1_000_000u64)
+                    } else {
+                        breaker_release_probe_raw(st)
+                    }
                 }
+                _ => ()
             }
             match primary_err {
                 .Some(pe) => fail combine_decision_errors(pe, move fb_err)

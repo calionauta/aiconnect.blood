@@ -3226,3 +3226,573 @@ test "decide_with_breakers trips both endpoints to zero-I/O ProviderUnavailable 
     }
 }
 
+test "Ai.Negotiate adapts and memoizes cache fields, json_schema to json_mode, max_completion_tokens, temperature, reasoning_effort, and stream_options" {
+    // 1. Cache fields (prompt_cache_key + prompt_cache_retention) rejected -> stripped & memoized.
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 400, body: r#"{"error":{"message":"property 'prompt_cache_key' is unsupported"}}"# },
+            SeqReply { status: 200, body: r#"{"model":"gpt-oss-120b","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok1"}}]}"# },
+            SeqReply { status: 200, body: r#"{"model":"gpt-oss-120b","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok2"}}]}"# },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let m = aiconnect.Model.new(.Compat, "gpt-oss-120b")
+            .with_base_url("https://groq.local/v1")
+            .with_max_retries(0)
+            .build()?
+        let req = aiconnect.GenerateRequest.prompt("hi")
+            .with_prompt_cache_key("sys-v1")
+            .with_prompt_cache_retention("24h")
+        let r1 = aiconnect.generate_text(m, req)?
+        assert r1.text == "ok1"
+        assert r1.attempts == 2u64
+
+        // Turn 2: memoized quirk strips both fields before sending (1 round-trip, 0 retries).
+        let r2 = aiconnect.generate_text(m, req)?
+        assert r2.text == "ok2"
+        assert r2.attempts == 1u64
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3
+        let b0 = parse_req_json(sent[0])
+        assert json_get(b0, "prompt_cache_key").as_str() == .Some("sys-v1")
+        assert json_get(b0, "prompt_cache_retention").as_str() == .Some("24h")
+        let b1 = parse_req_json(sent[1])
+        assert !json_has(b1, "prompt_cache_key")
+        assert !json_has(b1, "prompt_cache_retention")
+        let b2 = parse_req_json(sent[2])
+        assert !json_has(b2, "prompt_cache_key")
+        assert !json_has(b2, "prompt_cache_retention")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 2. json_schema -> json_object -> plain JSON prompt cascade & memoization.
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 400, body: r#"{"error":{"message":"json_schema is not supported"}}"# },
+            SeqReply { status: 422, body: r#"{"error":{"message":"response_format json_object not supported"}}"# },
+            SeqReply { status: 200, body: r#"{"model":"local-m","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"title\":\"A\",\"question\":\"Q?\"}"}}]}"# },
+            SeqReply { status: 200, body: r#"{"model":"local-m","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"title\":\"B\",\"question\":\"Q2?\"}"}}]}"# },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let m = aiconnect.Model.new(.Compat, "local-m")
+            .with_base_url("https://vllm.local/v1")
+            .with_max_retries(0)
+            .build()?
+        let req = aiconnect.GenerateRequest.prompt("produce card")
+            .with_schema<StrictCard>("strict_card")
+            .with_schema_fallback(true)
+        let r1 = aiconnect.generate_text(m, req)?
+        assert r1.attempts == 3u64
+        let r2 = aiconnect.generate_text(m, req)?
+        assert r2.attempts == 1u64
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 4
+        assert json_get(json_get(parse_req_json(sent[0]), "response_format"), "type").as_str() == .Some("json_schema")
+        assert json_get(json_get(parse_req_json(sent[1]), "response_format"), "type").as_str() == .Some("json_object")
+        let b2 = parse_req_json(sent[2])
+        assert !json_has(b2, "response_format")
+        let sys2 = json_get(json_at(json_get(b2, "messages"), 0), "content").as_str() ?? ""
+        assert sys2.contains("JSON")
+        assert !json_has(parse_req_json(sent[3]), "response_format")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 3. max_completion_tokens, temperature, reasoning_effort, and adaptation cap (max 3 per call).
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 400, body: r#"{"error":{"message":"Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."}}"# },
+            SeqReply { status: 400, body: r#"{"error":{"message":"Unsupported parameter: 'temperature' does not support 0.4"}}"# },
+            SeqReply { status: 400, body: r#"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}"# },
+            SeqReply { status: 200, body: r#"{"model":"mystery-m","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"adapted"}}]}"# },
+            SeqReply { status: 200, body: r#"{"model":"mystery-m","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"cached"}}]}"# },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let m = aiconnect.Model.new(.Compat, "mystery-m")
+            .with_base_url("https://gw.local/v1")
+            .with_max_retries(0)
+            .with_capabilities(aiconnect.ModelCapabilities {
+                reasoning: true,
+                temperature: true,
+                use_max_completion_tokens: false,
+            })
+            .build()?
+        let req = aiconnect.GenerateRequest.prompt("hi")
+            .with_max_tokens(128)
+            .with_temperature(0.4)
+            .with_reasoning_effort("low")
+        let r1 = aiconnect.generate_text(m, req)?
+        assert r1.text == "adapted"
+        assert r1.attempts == 4u64
+
+        // Second call applies all 3 learned quirks up front (0 retries).
+        let r2 = aiconnect.generate_text(m, req)?
+        assert r2.text == "cached"
+        assert r2.attempts == 1u64
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 5
+        let b0 = parse_req_json(sent[0])
+        assert json_get(b0, "max_tokens").as_u64() == .Some(128u64)
+        assert !json_has(b0, "max_completion_tokens")
+        let b1 = parse_req_json(sent[1])
+        assert json_get(b1, "max_completion_tokens").as_u64() == .Some(128u64)
+        assert !json_has(b1, "max_tokens")
+        assert json_has(b1, "temperature")
+        let b2 = parse_req_json(sent[2])
+        assert !json_has(b2, "temperature")
+        assert json_get(b2, "reasoning_effort").as_str() == .Some("low")
+        let b3 = parse_req_json(sent[3])
+        assert json_get(b3, "max_completion_tokens").as_u64() == .Some(128u64)
+        assert !json_has(b3, "temperature")
+        assert !json_has(b3, "reasoning_effort")
+        let b4 = parse_req_json(sent[4])
+        assert json_get(b4, "max_completion_tokens").as_u64() == .Some(128u64)
+        assert !json_has(b4, "temperature")
+        assert !json_has(b4, "reasoning_effort")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 4. stream_options rejected on open_stream -> omitted & memoized on next stream call.
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 400, body: r#"{"error":{"message":"unknown parameter stream_options"}}"# },
+            SeqReply { status: 200, body: "data: {\"choices\":[{\"delta\":{\"content\":\"s1\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n" },
+            SeqReply { status: 200, body: "data: {\"choices\":[{\"delta\":{\"content\":\"s2\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n" },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let m = aiconnect.Model.new(.Compat, "ollama-gw")
+            .with_base_url("https://stream.local/v1")
+            .with_max_retries(0)
+            .build()?
+        let s1 = aiconnect.stream_text(m, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
+        assert s1.text == "s1"
+        let s2 = aiconnect.stream_text(m, aiconnect.GenerateRequest.prompt("hi2"), |_| true)?
+        assert s2.text == "s2"
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3
+        assert json_has(parse_req_json(sent[0]), "stream_options")
+        let b1 = parse_req_json(sent[1])
+        assert json_get(b1, "stream").as_bool() == .Some(true)
+        assert !json_has(b1, "stream_options")
+        let b2 = parse_req_json(sent[2])
+        assert json_get(b2, "stream").as_bool() == .Some(true)
+        assert !json_has(b2, "stream_options")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 5. Adaptation cap stops after 3 distinct adaptations on a single call.
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 400, body: r#"{"error":{"message":"prompt_cache_key unsupported"}}"# },
+            SeqReply { status: 400, body: r#"{"error":{"message":"unsupported max_tokens; use max_completion_tokens"}}"# },
+            SeqReply { status: 400, body: r#"{"error":{"message":"temperature not supported"}}"# },
+            SeqReply { status: 400, body: r#"{"error":{"message":"reasoning_effort not supported"}}"# },
+            SeqReply { status: 200, body: r#"{"model":"cap-m","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"too late"}}]}"# },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let m = aiconnect.Model.new(.Compat, "cap-m")
+            .with_base_url("https://cap.local/v1")
+            .with_max_retries(0)
+            .with_capabilities(aiconnect.ModelCapabilities {
+                reasoning: true,
+                temperature: true,
+                use_max_completion_tokens: false,
+            })
+            .build()?
+        let res = try aiconnect.generate_text(
+            m,
+            aiconnect.GenerateRequest.prompt("hi")
+                .with_prompt_cache_key("k")
+                .with_max_tokens(64)
+                .with_temperature(0.5)
+                .with_reasoning_effort("high"),
+        )
+        assert res is .Err(.Http { status: 400u16, .. })
+        assert http.ClientStubCtrl.request_count() == 4
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "Ai.Negotiate supports explicit EncodeOptions.omit_stream_options without changing encode_request default" {
+    let req = aiconnect.GenerateRequest.prompt("hi")
+    let caps = aiconnect.ModelCapabilities {}
+    let default_body = std.json.Value.parse(aiconnect.openai.encode_request("gpt-4o-mini", caps, req, true))?
+    assert json_has(default_body, "stream_options")
+    let omitted_body = std.json.Value.parse(aiconnect.openai.encode_request_with_options(
+        "gpt-4o-mini",
+        caps,
+        req,
+        aiconnect.openai.EncodeOptions { stream: true, omit_stream_options: true },
+    ))?
+    assert json_get(omitted_body, "stream").as_bool() == .Some(true)
+    assert !json_has(omitted_body, "stream_options")
+}
+
+test "extract_json_payload strips think and thought blocks case-insensitively including unclosed tags" {
+    let m = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk").build()?
+    provide {
+        aiconnect.Ai.Stub([
+            .Text("<think>plan {\"wrong\":1}</think>\n```json\n{\"title\":\"T1\",\"question\":\"Q1\"}\n```"),
+            .Text("<THOUGHT>first</thought> prefix <think>second</THINK> {\"title\":\"T2\",\"question\":\"Q2\"}"),
+            .Text("{\"title\":\"T3\",\"question\":\"Q3\"}<think>unclosed tail {\"bad\":2}"),
+            .Text("<thought>still reasoning with no close or json"),
+            .Text("{\"title\":\"T4\",\"question\":\"Q4\"}"),
+            .Text("<thinking>not stripped {\"title\":\"T5\",\"question\":\"Q5\"}"),
+        ]),
+    } {
+        let (c1, _) = aiconnect.generate_object<StrictCard>(m, aiconnect.GenerateRequest.prompt("1"))?
+        assert c1.title == "T1"
+        assert c1.question == "Q1"
+
+        let (c2, _) = aiconnect.generate_object<StrictCard>(m, aiconnect.GenerateRequest.prompt("2"))?
+        assert c2.title == "T2"
+        assert c2.question == "Q2"
+
+        let (c3, _) = aiconnect.generate_object<StrictCard>(m, aiconnect.GenerateRequest.prompt("3"))?
+        assert c3.title == "T3"
+        assert c3.question == "Q3"
+
+        // Unclosed <thought> with no JSON before it triggers repair retry and succeeds on next reply.
+        let (c4, r4) = aiconnect.generate_object<StrictCard>(m, aiconnect.GenerateRequest.prompt("4"))?
+        assert c4.title == "T4"
+        assert r4.steps == 2u64
+
+        // Unclosed <thinking> is not matched by <think>/<thought> stripping.
+        let (c5, _) = aiconnect.generate_object<StrictCard>(m, aiconnect.GenerateRequest.prompt("5"))?
+        assert c5.title == "T5"
+        assert c5.question == "Q5"
+    }
+}
+
+test "ReasoningBudgetExhausted triggers on Length with empty text and reasoning in unary, stream, and generate_object, and is fallback-eligible" {
+    let primary = aiconnect.Model.new(.OpenAI, "o3-mini").with_api_key("sk-p").with_max_retries(0).build()?
+    let backup = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-b").with_max_retries(0).build()?
+
+    // 1. Unary via Ai.Live + Ai.Fallback fails over on ReasoningBudgetExhausted.
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply {
+                status: 200,
+                body: r#"{"model":"o3-mini","choices":[{"finish_reason":"length","message":{"role":"assistant","content":"","reasoning_content":"deep thought"}}],"usage":{"prompt_tokens":10,"completion_tokens":50,"total_tokens":60,"completion_tokens_details":{"reasoning_tokens":50}}}"#,
+            },
+            SeqReply {
+                status: 200,
+                body: r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"backup answer"}}]}"#,
+            },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+        aiconnect.Ai.Fallback(backup),
+    } {
+        let resp = aiconnect.generate_text(primary, aiconnect.GenerateRequest.prompt("think hard"))?
+        assert resp.text == "backup answer"
+        assert resp.used_fallback
+        assert http.ClientStubCtrl.request_count() == 2
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 2. stream_text raises ReasoningBudgetExhausted when stream finishes with Length and reasoning only.
+    provide {
+        aiconnect.Ai.Stub([
+            .Stream([
+                .ReasoningDelta("still thinking"),
+                .UsageUpdate(aiconnect.Usage { output_tokens: 100, reasoning_tokens: 100, total_tokens: 100 }),
+                .Done(.Length),
+            ]),
+            .Response(aiconnect.GenerateResponse {
+                text: "",
+                reasoning: "spent budget",
+                usage: aiconnect.Usage { reasoning_tokens: 77 },
+                finish_reason: .Length,
+            }),
+        ]),
+    } {
+        let sr = try aiconnect.stream_text(primary, aiconnect.GenerateRequest.prompt("hi"), |_| true)
+        match sr {
+            .Err(.ReasoningBudgetExhausted { reasoning_tokens, .. }) => assert reasoning_tokens == 100u64
+            _ => assert false
+        }
+
+        let gor = try aiconnect.generate_object<StrictCard>(primary, aiconnect.GenerateRequest.prompt("hi"))
+        match gor {
+            .Err(.ReasoningBudgetExhausted { reasoning_tokens, .. }) => assert reasoning_tokens == 77u64
+            _ => assert false
+        }
+    }
+}
+
+priv struct SharedBreakerHolder {
+    primary: aiconnect.SharedCircuitBreaker,
+    fallback: aiconnect.SharedCircuitBreaker,
+}
+
+priv fn release_shared_holder(move h: SharedBreakerHolder) {
+    let SharedBreakerHolder { primary, fallback } = move h
+    aiconnect.SharedCircuitBreaker.release(move primary)
+    aiconnect.SharedCircuitBreaker.release(move fallback)
+}
+
+test "SharedCircuitBreaker shares state across handles and decide_with_shared_breakers trips both to zero-IO ProviderUnavailable" {
+    let qs: Vec<aiconnect.DecisionQuestion> = [
+        aiconnect.DecisionQuestion { key: "risk", text: "Risk?" },
+    ]
+    let primary = aiconnect.DecisionConfig {
+        protocol: .GeminiDecisions,
+        base_url: "https://primary.local",
+        model: "gem-p",
+        max_retries: 0,
+    }
+    let backup = aiconnect.DecisionConfig {
+        protocol: .SystemOne,
+        base_url: "https://backup.local",
+        model: "s1-b",
+        max_retries: 0,
+    }
+    let cfg = aiconnect.CircuitBreakerConfig { failure_threshold: 1, open_duration_ms: 30_000 }
+    let holder = SharedBreakerHolder {
+        primary: aiconnect.SharedCircuitBreaker.new(cfg),
+        fallback: aiconnect.SharedCircuitBreaker.new(cfg),
+    }
+    defer release_shared_holder(move holder)
+
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 503, body: r#"{"error":{"message":"p down"}}"# },
+            SeqReply { status: 503, body: r#"{"error":{"message":"fb down"}}"# },
+            SeqReply { status: 200, body: r#"{"model":"gem-p","answers":{"risk":{"noul":0.3}}}"# },
+        ]),
+        std.sys.Clock.Test,
+    } {
+        std.sys.Clock.TestControl.reset()
+        let both_fail = try aiconnect.decide_with_shared_breakers(
+            holder.primary,
+            .Some(aiconnect.SharedCircuitBreaker.share(holder.fallback)),
+            primary,
+            .Some(backup.clone()),
+            "{}",
+            qs,
+        )
+        match both_fail {
+            .Err(err) => {
+                let msg = aiconnect.AiError.message(err)
+                assert msg.contains("p down")
+                assert msg.contains("fb down")
+            }
+            .Ok(_) => assert false
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+
+        let both_open = try aiconnect.decide_with_shared_breakers(
+            holder.primary,
+            .Some(aiconnect.SharedCircuitBreaker.share(holder.fallback)),
+            primary,
+            .Some(backup.clone()),
+            "{}",
+            qs,
+        )
+        assert both_open is .Err(.ProviderUnavailable { .. })
+        assert http.ClientStubCtrl.request_count() == 2
+
+        let t0 = std.sys.Clock.now() / 1_000_000u64
+        assert holder.primary.is_open(t0)
+        assert holder.fallback.is_open(t0)
+        holder.primary.reset()
+        assert !holder.primary.is_open(t0)
+        let ok = aiconnect.decide_with_shared_breakers(
+            holder.primary,
+            .Some(aiconnect.SharedCircuitBreaker.share(holder.fallback)),
+            primary,
+            .Some(backup),
+            "{}",
+            qs,
+        )?
+        assert !ok.used_fallback
+        assert ok.prob("risk") == 0.3
+        assert http.ClientStubCtrl.request_count() == 3
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+priv layer StreamFailoverHttp: http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.ClientStubCtrl.clear_routes()
+        if req.url.contains("idle-timeout.local") {
+            http.ClientStubCtrl.set_default_reply(.Some(.BodyErr {
+                status: 200u16,
+                prefix: [],
+                kind: .Timeout { phase: .Idle },
+            }))
+        } else if req.url.contains("sse-err.local") {
+            http.ClientStubCtrl.set_default_reply(.Some(make_stub_reply(SeqReply {
+                status: 200u16,
+                body: "event: error\ndata: {\"error\":{\"message\":\"upstream busy\"}}\n\n",
+            })))
+        } else if req.url.contains("ctx-err.local") {
+            http.ClientStubCtrl.set_default_reply(.Some(make_stub_reply(SeqReply {
+                status: 200u16,
+                body: "event: error\ndata: {\"error\":{\"message\":\"context length exceeded\"}}\n\n",
+            })))
+        } else {
+            http.ClientStubCtrl.set_default_reply(.Some(make_stub_reply(SeqReply {
+                status: 200u16,
+                body: "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" second\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            })))
+        }
+        http.Client.open(req)?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+test "Ai.Fallback fails over on pre-first-token SSE Error and IdleTimeout without dropping first backup token or leaking bodies" {
+    let backup = aiconnect.Model.new(.Compat, "m-backup")
+        .with_base_url("https://backup.local/v1")
+        .with_max_retries(0)
+        .build()?
+
+    // 1. Pre-first-token SSE .Error fails over and preserves backup's first token.
+    provide {
+        http.Client.Stub(.empty()),
+        StreamFailoverHttp,
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+        aiconnect.Ai.Fallback(backup),
+    } {
+        let p_sse = aiconnect.Model.new(.Compat, "m-sse")
+            .with_base_url("https://sse-err.local/v1")
+            .with_max_retries(0)
+            .build()?
+        let h = aiconnect.Ai.open_stream(p_sse, aiconnect.GenerateRequest.prompt("hi"))?
+        defer aiconnect.Ai.close_stream(move h)
+        assert aiconnect.StreamHandle.used_fallback(h)
+        let first = aiconnect.Ai.next_event(mut h)?
+        assert first == .Some(.TextDelta("first"))
+        let second = aiconnect.Ai.next_event(mut h)?
+        assert second == .Some(.TextDelta(" second"))
+        assert http.ClientStubCtrl.request_count() == 2
+        assert http.ClientStubCtrl.open_body_count() == 1
+    }
+
+    // 2. Pre-first-token Timeout (BodyErr) fails over cleanly and closes dead body handle.
+    provide {
+        http.Client.Stub(.empty()),
+        StreamFailoverHttp,
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+        aiconnect.Ai.Fallback(backup),
+    } {
+        let p_timeout = aiconnect.Model.new(.Compat, "m-timeout")
+            .with_base_url("https://idle-timeout.local/v1")
+            .with_max_retries(0)
+            .build()?
+        let resp = aiconnect.stream_text(p_timeout, aiconnect.GenerateRequest.prompt("hi"), |_| true)?
+        assert resp.text == "first second"
+        assert resp.used_fallback
+        assert http.ClientStubCtrl.request_count() == 2
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 3. Inline ContextOverflow on first event is NOT fallback-eligible.
+    provide {
+        http.Client.Stub(.empty()),
+        StreamFailoverHttp,
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+        aiconnect.Ai.Fallback(backup),
+    } {
+        let p_ctx = aiconnect.Model.new(.Compat, "m-ctx")
+            .with_base_url("https://ctx-err.local/v1")
+            .with_max_retries(0)
+            .build()?
+        let res = try aiconnect.stream_text(p_ctx, aiconnect.GenerateRequest.prompt("hi"), |_| true)
+        assert res is .Err(.ContextOverflow { .. })
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "Ai.FallbackChain skips two open circuits in 0ms to hit model 3, supports pre-first-token stream failover, and combines errors when all fail" {
+    let m1 = aiconnect.Model.new(.OpenAI, "m1").with_api_key("sk-1").build()?
+    let m2 = aiconnect.Model.new(.OpenAI, "m2").with_api_key("sk-2").build()?
+    let m3 = aiconnect.Model.new(.OpenAI, "m3").with_api_key("sk-3").build()?
+    let cfg = aiconnect.CircuitBreakerConfig { failure_threshold: 1, open_duration_ms: 30_000 }
+
+    provide {
+        std.sys.Clock.Test,
+        aiconnect.Ai.Stub([
+            // Call 1: m1 fails (trips m1), m2 fails (trips m2), m3 succeeds.
+            .Err(.Http { status: 503, provider: "openai", message: "m1 down", retryable: true, retry_after_ms: .None }),
+            .Err(.Http { status: 429, provider: "openai", message: "m2 limited", retryable: true, retry_after_ms: .None }),
+            .Text("from m3"),
+            // Call 2 (unary): m1 and m2 are open -> skipped immediately, hits m3 directly.
+            .Text("from m3 again"),
+            // Call 3 (stream): m1 and m2 are open -> skipped immediately, hits m3 stream.
+            .Stream([.TextDelta("s3-a"), .TextDelta("s3-b"), .Done(.Stop)]),
+            // Call 4 (stream after cooldown): m1 emits .Error (re-trips), m2 times out (re-trips), m3 fails.
+            .Stream([.Error("m1 sse err")]),
+            .Err(.Transport { kind: "timeout", message: "m2 timeout", retryable: true }),
+            .Err(.Http { status: 502, provider: "openai", message: "m3 bad gw", retryable: true, retry_after_ms: .None }),
+        ]),
+        aiconnect.Ai.FallbackChain([m2, m3], cfg),
+    } {
+        std.sys.Clock.TestControl.reset()
+        let r1 = aiconnect.generate_text(m1, aiconnect.GenerateRequest.prompt("p1"))?
+        assert r1.text == "from m3"
+        assert r1.used_fallback
+        assert aiconnect.AiStubCtrl.call_count() == 3
+
+        let r2 = aiconnect.generate_text(m1, aiconnect.GenerateRequest.prompt("p2"))?
+        assert r2.text == "from m3 again"
+        assert r2.used_fallback
+        // Only 1 new downstream call (m3); m1 and m2 were skipped in 0ms.
+        assert aiconnect.AiStubCtrl.call_count() == 4
+        assert aiconnect.AiStubCtrl.calls()[3].0.model == "m3"
+
+        let r3 = aiconnect.stream_text(m1, aiconnect.GenerateRequest.prompt("p3"), |_| true)?
+        assert r3.text == "s3-as3-b"
+        assert r3.used_fallback
+        assert aiconnect.AiStubCtrl.call_count() == 5
+        assert aiconnect.AiStubCtrl.calls()[4].0.model == "m3"
+
+        std.sys.Clock.TestControl.advance(std.time.millis(30_000))
+        let r4 = try aiconnect.stream_text(m1, aiconnect.GenerateRequest.prompt("p4"), |_| true)
+        match r4 {
+            .Err(.ProviderUnavailable { message }) => {
+                assert message.contains("m1 sse err")
+                assert message.contains("m2 timeout")
+                assert message.contains("m3 bad gw")
+            }
+            _ => assert false
+        }
+    }
+}
+

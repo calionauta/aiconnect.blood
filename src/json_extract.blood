@@ -1,8 +1,86 @@
 namespace aiconnect.json
 
-/// Strip markdown code fences (` ```json ... ``` `) and extract the outermost JSON object or array.
+priv fn matches_ascii_tag_at(bytes: [u8], pos: u64, tag: str) -> bool {
+    let tbytes = std.bytes.of_str(tag)
+    if pos + tbytes.len() > bytes.len() {
+        return false
+    }
+    for j in 0..tbytes.len() {
+        let b = bytes[pos + j]
+        let lower_b = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lower_b != tbytes[j] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_think_open_tag(bytes: [u8], pos: u64) -> Option<str> {
+    if matches_ascii_tag_at(bytes, pos, "<think>") {
+        return .Some("</think>")
+    }
+    if matches_ascii_tag_at(bytes, pos, "<thought>") {
+        return .Some("</thought>")
+    }
+    .None
+}
+
+priv fn strip_think_blocks(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let len = bytes.len()
+    let has_lt = for k in 0..len {
+        if bytes[k] == '<' { break true }
+    } else { false }
+    if !has_lt {
+        return raw.clone()
+    }
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    let seg_start: u64 = 0u64
+    let changed = false
+    while i < len {
+        if bytes[i] == '<' {
+            if match_think_open_tag(bytes.view_of(), i) is .Some(close_tag) {
+                changed = true
+                if i > seg_start {
+                    out.push_str(raw[seg_start..i])
+                }
+                let open_len: u64 = if close_tag == "</think>" { 7u64 } else { 9u64 }
+                let j = i + open_len
+                let closed = false
+                while j < len {
+                    if bytes[j] == '<' && matches_ascii_tag_at(bytes.view_of(), j, close_tag) {
+                        i = j + close_tag.len()
+                        seg_start = i
+                        closed = true
+                        break
+                    }
+                    j += 1u64
+                }
+                if !closed {
+                    // Unclosed <think>/<thought> block: truncate to end of input.
+                    seg_start = len
+                    break
+                }
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if !changed {
+        return raw.clone()
+    }
+    if seg_start < len {
+        out.push_str(raw[seg_start..len])
+    }
+    out.finish()
+}
+
+/// Strip `<think>...</think>` / `<thought>...</thought>` blocks (case-insensitive, including unclosed),
+/// markdown code fences (` ```json ... ``` `), and extract the outermost JSON object or array.
 pub fn extract_json_payload(raw: str) -> str {
-    let s = raw.trim()
+    let cleaned = strip_think_blocks(raw)
+    let s = cleaned.trim()
     if s.starts_with("```") {
         let after_nl = try { s.find("\n")? + 1 } catch { std.NotFound { .. } => 3 }
         let rest = if after_nl < s.len() { s[after_nl..s.len()].clone() } else { "" }

@@ -9,12 +9,34 @@ pub fn chat_endpoint(base_url: str) -> str {
     "${url}/v1/chat/completions"
 }
 
+/// Encoding options for OpenAI Chat Completions requests.
+@derive(Eq, Show, Copy)
+pub struct EncodeOptions {
+    pub stream: bool = false,
+    pub omit_stream_options: bool = false,
+}
+
 /// Encode a `GenerateRequest` into an OpenAI Chat Completions JSON body.
 pub fn encode_request(
     model: str,
     caps: aiconnect.ModelCapabilities,
     req: aiconnect.GenerateRequest,
     stream: bool,
+) -> str {
+    encode_request_with_options(
+        model,
+        caps,
+        req,
+        EncodeOptions { stream, omit_stream_options: false },
+    )
+}
+
+/// Encode a `GenerateRequest` into an OpenAI Chat Completions JSON body with explicit options.
+pub fn encode_request_with_options(
+    model: str,
+    caps: aiconnect.ModelCapabilities,
+    req: aiconnect.GenerateRequest,
+    opts: EncodeOptions,
 ) -> str {
     let msgs = aiconnect.normalize_tool_messages(req.messages)
     let w = std.json.Writer.new()
@@ -26,12 +48,14 @@ pub fn encode_request(
     }
     w.end_array()
 
-    if stream {
+    if opts.stream {
         w.field_bool("stream", true)
-        w.key("stream_options")
-        w.begin_object()
-        w.field_bool("include_usage", true)
-        w.end_object()
+        if !opts.omit_stream_options {
+            w.key("stream_options")
+            w.begin_object()
+            w.field_bool("include_usage", true)
+            w.end_object()
+        }
     }
     let suppress_temp = aiconnect.is_openai_reasoning_model(model)
         && aiconnect.is_active_reasoning_effort(req.reasoning_effort)

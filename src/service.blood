@@ -10,6 +10,7 @@ pub linear struct StreamHandle {
     priv slot: u64,
     priv gen: u64,
     priv used_fallback: bool = false,
+    priv pending_first: Option<StreamEvent> = .None,
 }
 
 /// True when `Ai.Fallback` routed this stream to the configured backup model.
@@ -103,11 +104,36 @@ priv fn close_slot_opt(move slot_opt: Option<LiveSlot>) needs { http.Client } {
     }
 }
 
+priv const MAX_QUIRK_ADAPTATIONS: u64 = 3u64
+
+@derive(Eq, Show, Copy)
+priv struct ModelQuirks {
+    no_cache_fields: bool = false,
+    no_json_schema: bool = false,
+    no_json_mode: bool = false,
+    use_max_completion_tokens: bool = false,
+    no_temperature: bool = false,
+    no_reasoning_effort: bool = false,
+    no_stream_options: bool = false,
+}
+
+priv fn merge_quirks(a: ModelQuirks, b: ModelQuirks) -> ModelQuirks {
+    ModelQuirks {
+        no_cache_fields: a.no_cache_fields || b.no_cache_fields,
+        no_json_schema: a.no_json_schema || b.no_json_schema,
+        no_json_mode: a.no_json_mode || b.no_json_mode,
+        use_max_completion_tokens: a.use_max_completion_tokens || b.use_max_completion_tokens,
+        no_temperature: a.no_temperature || b.no_temperature,
+        no_reasoning_effort: a.no_reasoning_effort || b.no_reasoning_effort,
+        no_stream_options: a.no_stream_options || b.no_stream_options,
+    }
+}
+
 priv linear struct LiveState {
     issuer: u64,
     next_gen: u64,
     slots: Vec<LiveSlotEntry>,
-    schema_unsupported: Set<str>,
+    quirks: Map<str, ModelQuirks>,
 }
 
 priv fn next_issuer_id() -> u64 {
@@ -120,7 +146,7 @@ priv fn live_state_new() -> std.sync.Shared<std.sync.Mutex<LiveState>> {
         issuer: next_issuer_id(),
         next_gen: 1u64,
         slots: Vec.new_linear<LiveSlotEntry>(),
-        schema_unsupported: Set.new<str>(),
+        quirks: Map.new<str, ModelQuirks>(),
     })
 }
 
@@ -263,13 +289,28 @@ priv fn encode_provider_request(
     model_id: str,
     req: GenerateRequest,
     stream: bool,
+    quirks: ModelQuirks,
 ) -> (str, str, str) {
     let base = Model.effective_base_url(model)
     let caps = effective_capabilities(model, req)
+    if quirks.use_max_completion_tokens {
+        caps.use_max_completion_tokens = true
+    }
+    if quirks.no_temperature {
+        caps.temperature = false
+    }
     match model.provider {
         .OpenAI | .OpenRouter | .Compat => (
             aiconnect.openai.chat_endpoint(base),
-            aiconnect.openai.encode_request(model_id, caps, req, stream),
+            aiconnect.openai.encode_request_with_options(
+                model_id,
+                caps,
+                req,
+                aiconnect.openai.EncodeOptions {
+                    stream,
+                    omit_stream_options: quirks.no_stream_options,
+                },
+            ),
             "",
         )
         .Anthropic => {
@@ -493,6 +534,20 @@ priv fn merge_headers(base: Vec<(str, str)>, extra: Vec<(str, str)>) -> Vec<(str
     out
 }
 
+priv fn is_param_rejected(lower: str, name: str) -> bool {
+    lower.contains(name) && (
+        lower.contains("unsupported")
+        || lower.contains("not supported")
+        || lower.contains("does not support")
+        || lower.contains("unrecognized")
+        || lower.contains("unknown")
+        || lower.contains("invalid")
+        || lower.contains("not allowed")
+        || lower.contains("extra_forbidden")
+        || lower.contains("only the default")
+    )
+}
+
 priv fn is_schema_rejection_error(err: AiError) -> bool {
     match err {
         .Http { status, message, .. } => {
@@ -510,40 +565,145 @@ priv fn is_schema_rejection_error(err: AiError) -> bool {
     }
 }
 
-priv fn schema_memo_key(model: Model, model_id: str) -> str {
+priv fn model_memo_key(model: Model, model_id: str) -> str {
     "${ProviderKind.as_str(model.provider)}|${Model.effective_base_url(model)}|${model_id}"
 }
 
-priv fn live_is_schema_unsupported(
+priv fn live_get_quirks(
     store: view std.sync.Shared<std.sync.Mutex<LiveState>>,
     key: str,
-) -> bool {
-    std.sync.Shared.with_mutex<LiveState, bool>(
+) -> ModelQuirks {
+    std.sync.Shared.with_mutex<LiveState, ModelQuirks>(
         store,
-        |mut st: LiveState| -> bool {
-            st.schema_unsupported.contains(key)
+        |mut st: LiveState| -> ModelQuirks {
+            st.quirks.lookup(key) ?? ModelQuirks {}
         },
     )
 }
 
-priv fn live_mark_schema_unsupported(
+priv fn live_merge_quirks(
     store: view std.sync.Shared<std.sync.Mutex<LiveState>>,
     key: str,
+    patch: ModelQuirks,
 ) {
     std.sync.Shared.with_mutex<LiveState, ()>(
         store,
         |mut st: LiveState| {
-            let _ = st.schema_unsupported.insert(key.clone())
+            let existing = st.quirks.lookup(key) ?? ModelQuirks {}
+            st.quirks.insert(key.clone(), merge_quirks(existing, patch))
         },
     )
 }
 
-priv fn downgrade_schema_request(req: GenerateRequest) -> GenerateRequest {
-    let downgraded = req.clone()
-    downgraded.response_schema = .None
-    downgraded.json_mode = true
-    downgraded.schema_fallback = false
-    downgraded
+priv fn request_mentions_json(req: GenerateRequest) -> bool {
+    if lower_ascii(req.system).contains("json") {
+        return true
+    }
+    if !req.messages.is_empty() {
+        let last_text = Message.text(req.messages[req.messages.len() - 1])
+        if lower_ascii(last_text).contains("json") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn apply_quirks_to_request(req: GenerateRequest, quirks: ModelQuirks) -> GenerateRequest {
+    let out = req.clone()
+    if quirks.no_cache_fields {
+        out.prompt_cache_key = ""
+        out.prompt_cache_retention = ""
+    }
+    if quirks.no_temperature {
+        out.temperature = .None
+    }
+    if quirks.no_reasoning_effort {
+        out.reasoning_effort = ""
+    }
+    if quirks.no_json_mode && (out.json_mode || out.response_schema.is_some()) {
+        out.response_schema = .None
+        out.json_mode = false
+        out.schema_fallback = false
+        if !request_mentions_json(out) {
+            let inst = "Respond ONLY with a valid JSON object (no markdown fences or extra prose)."
+            if out.system.trim().is_empty() {
+                out.system = inst
+            } else {
+                out.system.push("\n\n")
+                out.system.push(inst)
+            }
+        }
+    } else if quirks.no_json_schema && (out.schema_fallback || out.json_mode) && out.response_schema.is_some() {
+        out.response_schema = .None
+        out.json_mode = true
+        out.schema_fallback = false
+    }
+    out
+}
+
+priv fn detect_quirk_adaptation(
+    err: AiError,
+    req: GenerateRequest,
+    current: ModelQuirks,
+    stream: bool,
+) -> Option<ModelQuirks> {
+    let .Http { status, message, .. } = err else { return .None }
+    if status != 400u16 && status != 422u16 {
+        return .None
+    }
+    let lower = lower_ascii(message)
+    if !current.no_cache_fields
+        && (!req.prompt_cache_key.trim().is_empty() || !req.prompt_cache_retention.trim().is_empty())
+        && (lower.contains("prompt_cache_key") || lower.contains("prompt_cache_retention"))
+    {
+        return .Some(ModelQuirks { no_cache_fields: true })
+    }
+    if stream && !current.no_stream_options && lower.contains("stream_options") {
+        return .Some(ModelQuirks { no_stream_options: true })
+    }
+    if !current.use_max_completion_tokens
+        && req.max_tokens.is_some()
+        && (lower.contains("max_completion_tokens") || is_param_rejected(lower, "max_tokens"))
+    {
+        return .Some(ModelQuirks { use_max_completion_tokens: true })
+    }
+    if !current.no_temperature && req.temperature.is_some() && is_param_rejected(lower, "temperature") {
+        return .Some(ModelQuirks { no_temperature: true })
+    }
+    if !current.no_reasoning_effort
+        && !req.reasoning_effort.trim().is_empty()
+        && is_param_rejected(lower, "reasoning_effort")
+    {
+        return .Some(ModelQuirks { no_reasoning_effort: true })
+    }
+    if (req.schema_fallback || req.json_mode) && is_schema_rejection_error(err) {
+        if req.response_schema.is_some() && !current.no_json_schema {
+            return .Some(ModelQuirks { no_json_schema: true })
+        }
+        if req.json_mode && req.response_schema.is_none() && !current.no_json_mode {
+            return .Some(ModelQuirks { no_json_mode: true })
+        }
+    }
+    .None
+}
+
+/// Fail with `AiError.ReasoningBudgetExhausted` when generation hits `Length` with empty text
+/// after emitting reasoning content or consuming reasoning tokens.
+pub fn check_reasoning_budget_exhausted(resp: GenerateResponse) -> () fails { AiError } {
+    if resp.finish_reason == .Length
+        && resp.text.trim().is_empty()
+        && (!resp.reasoning.trim().is_empty() || resp.usage.reasoning_tokens > 0u64)
+    {
+        let raw = if !resp.raw_body.is_empty() {
+            resp.raw_body.clone()
+        } else {
+            resp.reasoning.clone()
+        }
+        fail AiError.ReasoningBudgetExhausted {
+            reasoning_tokens: resp.usage.reasoning_tokens,
+            raw,
+        }
+    }
 }
 
 priv fn decode_provider_response(
@@ -566,8 +726,9 @@ priv fn live_generate_once(
     model_id: str,
     headers: Vec<(str, str)>,
     timeouts: aiconnect.transport.TimeoutConfig,
+    quirks: ModelQuirks,
 ) -> GenerateResponse needs { http.Client, std.sys.Clock } fails { AiError } {
-    let (url, body, forced_tool) = encode_provider_request(model, model_id, req, false)
+    let (url, body, forced_tool) = encode_provider_request(model, model_id, req, false, quirks)
     let (raw_body, attempts) = aiconnect.transport.post_json_with_retry_cfg(
         url,
         body,
@@ -581,6 +742,7 @@ priv fn live_generate_once(
     )?
     match decode_provider_response(model.provider, raw_body, model_id, forced_tool) {
         .Ok(resp) => {
+            check_reasoning_budget_exhausted(resp)?
             let out = move resp
             out.attempts = attempts
             move out
@@ -596,8 +758,9 @@ priv fn live_open_stream_once(
     model_id: str,
     headers: Vec<(str, str)>,
     timeouts: aiconnect.transport.TimeoutConfig,
+    quirks: ModelQuirks,
 ) -> StreamHandle needs { http.Client, std.sys.Clock } fails { AiError } {
-    let (url, body, forced_tool) = encode_provider_request(model, model_id, req, true)
+    let (url, body, forced_tool) = encode_provider_request(model, model_id, req, true, quirks)
     let (opened, _) = aiconnect.transport.open_stream_with_retry_cfg(
         url,
         body,
@@ -617,9 +780,9 @@ priv struct PreparedLiveCall {
     model_id: str,
     headers: Vec<(str, str)>,
     timeouts: aiconnect.transport.TimeoutConfig,
-    can_fallback: bool,
-    schema_key: str,
-    use_downgraded: bool,
+    memo_key: str,
+    quirks: ModelQuirks,
+    req: GenerateRequest,
 }
 
 priv fn prepare_live_call(
@@ -628,19 +791,19 @@ priv fn prepare_live_call(
     req: GenerateRequest,
     stream: bool,
 ) -> PreparedLiveCall fails { AiError } {
-    validate_request(model, req, stream)?
     let model_id = resolve_model_id(model, req)
-    let headers = merge_headers(model.default_headers, req.extra_headers)
+    let memo_key = model_memo_key(model, model_id)
+    let quirks = live_get_quirks(store, memo_key)
+    let effective_req = apply_quirks_to_request(req, quirks)
+    validate_request(model, effective_req, stream)?
+    let headers = merge_headers(model.default_headers, effective_req.extra_headers)
     let timeouts = aiconnect.transport.TimeoutConfig {
         timeout_ms: model.timeout_ms,
         headers_timeout_ms: model.headers_timeout_ms,
         idle_timeout_ms: model.idle_timeout_ms,
         total_deadline_ms: model.total_deadline_ms,
     }
-    let can_fallback = req.schema_fallback && req.response_schema.is_some()
-    let schema_key = if can_fallback { schema_memo_key(model, model_id) } else { "" }
-    let use_downgraded = can_fallback && live_is_schema_unsupported(store, schema_key)
-    PreparedLiveCall { model_id, headers, timeouts, can_fallback, schema_key, use_downgraded }
+    PreparedLiveCall { model_id, headers, timeouts, memo_key, quirks, req: effective_req }
 }
 
 /// Live HTTP-backed `Ai` layer over `http.Client` and `std.sys.Clock`.
@@ -650,20 +813,26 @@ pub layer Ai.Live: Ai needs { http.Client, std.sys.Clock } {
 
     fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
         let prep = prepare_live_call(store, model, req, false)?
-        if prep.use_downgraded {
-            return live_generate_once(model, downgrade_schema_request(req), prep.model_id, prep.headers, prep.timeouts)?
-        }
-        match try live_generate_once(model, req, prep.model_id, prep.headers, prep.timeouts) {
-            .Ok(resp) => move resp
-            .Err(err) => {
-                if prep.can_fallback && is_schema_rejection_error(err) {
-                    live_mark_schema_unsupported(store, prep.schema_key)
-                    let fb_req = downgrade_schema_request(req)
-                    let fb_resp = live_generate_once(model, fb_req, prep.model_id, prep.headers, prep.timeouts)?
-                    let out = move fb_resp
-                    out.attempts += 1u64
-                    move out
-                } else {
+        let current_quirks = prep.quirks
+        let current_req = prep.req
+        let adaptations: u64 = 0u64
+        loop {
+            match try live_generate_once(model, current_req, prep.model_id, prep.headers, prep.timeouts, current_quirks) {
+                .Ok(resp) => {
+                    let out = move resp
+                    out.attempts += adaptations
+                    return move out
+                }
+                .Err(err) => {
+                    if adaptations < MAX_QUIRK_ADAPTATIONS {
+                        if detect_quirk_adaptation(err, current_req, current_quirks, false) is .Some(patch) {
+                            live_merge_quirks(store, prep.memo_key, patch)
+                            current_quirks = merge_quirks(current_quirks, patch)
+                            current_req = apply_quirks_to_request(current_req, current_quirks)
+                            adaptations += 1u64
+                            continue
+                        }
+                    }
                     fail err
                 }
             }
@@ -672,17 +841,22 @@ pub layer Ai.Live: Ai needs { http.Client, std.sys.Clock } {
 
     fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
         let prep = prepare_live_call(store, model, req, true)?
-        if prep.use_downgraded {
-            return live_open_stream_once(store, model, downgrade_schema_request(req), prep.model_id, prep.headers, prep.timeouts)?
-        }
-        match try live_open_stream_once(store, model, req, prep.model_id, prep.headers, prep.timeouts) {
-            .Ok(h) => move h
-            .Err(err) => {
-                if prep.can_fallback && is_schema_rejection_error(err) {
-                    live_mark_schema_unsupported(store, prep.schema_key)
-                    let fb_req = downgrade_schema_request(req)
-                    live_open_stream_once(store, model, fb_req, prep.model_id, prep.headers, prep.timeouts)?
-                } else {
+        let current_quirks = prep.quirks
+        let current_req = prep.req
+        let adaptations: u64 = 0u64
+        loop {
+            match try live_open_stream_once(store, model, current_req, prep.model_id, prep.headers, prep.timeouts, current_quirks) {
+                .Ok(h) => return move h
+                .Err(err) => {
+                    if adaptations < MAX_QUIRK_ADAPTATIONS {
+                        if detect_quirk_adaptation(err, current_req, current_quirks, true) is .Some(patch) {
+                            live_merge_quirks(store, prep.memo_key, patch)
+                            current_quirks = merge_quirks(current_quirks, patch)
+                            current_req = apply_quirks_to_request(current_req, current_quirks)
+                            adaptations += 1u64
+                            continue
+                        }
+                    }
                     fail err
                 }
             }
@@ -725,6 +899,48 @@ priv fn adapt_request_for_backup(backup: Model, req: GenerateRequest) -> Generat
         fb_req.prompt_cache_retention = ""
     }
     fb_req
+}
+
+priv fn pop_handle_pending(mut handle: StreamHandle) -> Option<StreamEvent> {
+    std.mem.replace(mut handle.pending_first, .None)
+}
+
+priv fn classify_inline_stream_error(msg: str) -> AiError {
+    if aiconnect.retry.is_context_overflow(msg) {
+        .ContextOverflow { message: msg.clone(), raw: msg.clone() }
+    } else {
+        .StreamProtocol { message: msg.clone() }
+    }
+}
+
+priv fn open_stream_peeked(
+    target: Model,
+    req: GenerateRequest,
+    mark_fallback: bool,
+) -> Result<StreamHandle, AiError> needs { Ai } {
+    let h = match try Ai.open_stream(target, req) {
+        .Ok(handle) => move handle
+        .Err(err) => return .Err(err)
+    }
+    match try Ai.next_event(mut h) {
+        .Ok(ev_opt) => match ev_opt {
+            .Some(.Error(msg)) => {
+                Ai.close_stream(move h)
+                .Err(classify_inline_stream_error(msg))
+            }
+            other => {
+                h.pending_first = other
+                if mark_fallback {
+                    h.used_fallback = true
+                }
+                .Ok(move h)
+            }
+        }
+        .Err(err) => {
+            Ai.close_stream(move h)
+            .Err(err)
+        }
+    }
 }
 
 /// Middleware layer that short-circuits calls when `breaker` is open, routing to `backup` when provided
@@ -777,16 +993,14 @@ pub layer Ai.CircuitBreaker(move breaker: CircuitBreaker, backup: Option<Model>)
             match backup {
                 .Some(fb) => {
                     let fb_req = adapt_request_for_backup(fb, req)
-                    let fb_h = Ai.open_stream(fb, fb_req)?
-                    fb_h.used_fallback = true
-                    return move fb_h
+                    return open_stream_peeked(fb, fb_req, true)?
                 }
                 .None => fail AiError.ProviderUnavailable {
                     message: "circuit breaker open for ${ProviderKind.as_str(model.provider)}/${resolve_model_id(model, req)}",
                 }
             }
         }
-        match try Ai.open_stream(model, req) {
+        match open_stream_peeked(model, req, false) {
             .Ok(h) => {
                 breaker_record_success_raw(cb_state)
                 move h
@@ -796,9 +1010,7 @@ pub layer Ai.CircuitBreaker(move breaker: CircuitBreaker, backup: Option<Model>)
                     breaker_record_failure_raw(cb_cfg, cb_state, std.sys.Clock.now() / 1_000_000u64)
                     if backup is .Some(fb) {
                         let fb_req = adapt_request_for_backup(fb, req)
-                        let fb_h = Ai.open_stream(fb, fb_req)?
-                        fb_h.used_fallback = true
-                        return move fb_h
+                        return open_stream_peeked(fb, fb_req, true)?
                     }
                 } else {
                     breaker_release_probe_raw(cb_state)
@@ -809,6 +1021,9 @@ pub layer Ai.CircuitBreaker(move breaker: CircuitBreaker, backup: Option<Model>)
     }
 
     fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
+        if pop_handle_pending(mut handle) is .Some(ev) {
+            return .Some(ev)
+        }
         Ai.next_event(mut handle)?
     }
 
@@ -817,7 +1032,7 @@ pub layer Ai.CircuitBreaker(move breaker: CircuitBreaker, backup: Option<Model>)
     }
 }
 
-/// Middleware layer that retries eligible failures against `backup`.
+/// Middleware layer that retries eligible failures against `backup`, including pre-first-token stream errors.
 pub layer Ai.Fallback(backup: Model): Ai needs { Ai } {
     fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
         match try Ai.generate(model, req) {
@@ -836,14 +1051,12 @@ pub layer Ai.Fallback(backup: Model): Ai needs { Ai } {
     }
 
     fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
-        match try Ai.open_stream(model, req) {
+        match open_stream_peeked(model, req, false) {
             .Ok(h) => move h
             .Err(err) => {
                 if AiError.is_fallback_eligible(err) {
                     let fb_req = adapt_request_for_backup(backup, req)
-                    let fb = Ai.open_stream(backup, fb_req)?
-                    fb.used_fallback = true
-                    move fb
+                    open_stream_peeked(backup, fb_req, true)?
                 } else {
                     fail err
                 }
@@ -852,6 +1065,218 @@ pub layer Ai.Fallback(backup: Model): Ai needs { Ai } {
     }
 
     fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
+        if pop_handle_pending(mut handle) is .Some(ev) {
+            return .Some(ev)
+        }
+        Ai.next_event(mut handle)?
+    }
+
+    fn close_stream(move handle: StreamHandle) {
+        Ai.close_stream(move handle)
+    }
+}
+
+priv struct FallbackChainState {
+    cfg: CircuitBreakerConfig,
+    breakers: Map<str, CircuitBreakerState>,
+}
+
+priv fn chain_state_new(cfg: CircuitBreakerConfig) -> std.sync.Shared<std.sync.Mutex<FallbackChainState>> {
+    std.sync.Shared.new_mutex<FallbackChainState>(FallbackChainState {
+        cfg,
+        breakers: Map.new<str, CircuitBreakerState>(),
+    })
+}
+
+priv fn chain_state_shutdown(move store: std.sync.Shared<std.sync.Mutex<FallbackChainState>>) {
+    std.sync.Shared.release_mutex<FallbackChainState>(move store)
+}
+
+priv fn chain_allow(
+    store: view std.sync.Shared<std.sync.Mutex<FallbackChainState>>,
+    key: str,
+    now_ms: u64,
+) -> bool {
+    std.sync.Shared.with_mutex<FallbackChainState, bool>(store, |mut st: FallbackChainState| -> bool {
+        let b = st.breakers.lookup(key) ?? CircuitBreakerState {}
+        let open_duration_ms = st.cfg.open_duration_ms
+        let allowed = match b.mode {
+            .Closed => true
+            .Open => {
+                if now_ms >= b.opened_at_ms && (now_ms - b.opened_at_ms) >= open_duration_ms {
+                    b.mode = .HalfOpen
+                    b.half_open_in_flight = true
+                    true
+                } else {
+                    false
+                }
+            }
+            .HalfOpen => {
+                if !b.half_open_in_flight {
+                    b.half_open_in_flight = true
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        st.breakers.insert(key.clone(), b)
+        allowed
+    })
+}
+
+priv fn chain_record_success(
+    store: view std.sync.Shared<std.sync.Mutex<FallbackChainState>>,
+    key: str,
+) {
+    std.sync.Shared.with_mutex<FallbackChainState, ()>(store, |mut st: FallbackChainState| {
+        st.breakers.insert(key.clone(), CircuitBreakerState {})
+    })
+}
+
+priv fn chain_record_failure(
+    store: view std.sync.Shared<std.sync.Mutex<FallbackChainState>>,
+    key: str,
+    now_ms: u64,
+) {
+    std.sync.Shared.with_mutex<FallbackChainState, ()>(store, |mut st: FallbackChainState| {
+        let threshold = if st.cfg.failure_threshold == 0u64 { 1u64 } else { st.cfg.failure_threshold }
+        let b = st.breakers.lookup(key) ?? CircuitBreakerState {}
+        match b.mode {
+            .Closed => {
+                b.consecutive_failures += 1u64
+                if b.consecutive_failures >= threshold {
+                    b.mode = .Open
+                    b.opened_at_ms = now_ms
+                    b.half_open_in_flight = false
+                }
+            }
+            .HalfOpen | .Open => {
+                b.consecutive_failures += 1u64
+                b.mode = .Open
+                b.opened_at_ms = now_ms
+                b.half_open_in_flight = false
+            }
+        }
+        st.breakers.insert(key.clone(), b)
+    })
+}
+
+priv fn chain_release_probe(
+    store: view std.sync.Shared<std.sync.Mutex<FallbackChainState>>,
+    key: str,
+) {
+    std.sync.Shared.with_mutex<FallbackChainState, ()>(store, |mut st: FallbackChainState| {
+        let b = st.breakers.lookup(key) ?? CircuitBreakerState {}
+        if b.mode == .HalfOpen {
+            b.half_open_in_flight = false
+            st.breakers.insert(key.clone(), b)
+        }
+    })
+}
+
+priv fn append_chain_error(mut out: Vec<str>, label: str, msg: str) {
+    out.push("${label}: $msg")
+}
+
+priv fn chain_exhausted_error(errors: Vec<str>) -> AiError {
+    if errors.is_empty() {
+        return AiError.ProviderUnavailable { message: "all fallback chain targets unavailable" }
+    }
+    let joined = std.text.Builder.new()
+    for i in 0..errors.len() {
+        if i > 0u64 {
+            joined.push_str("; ")
+        }
+        joined.push_str(errors[i])
+    }
+    AiError.ProviderUnavailable {
+        message: "all fallback chain targets failed (${joined.finish()})",
+    }
+}
+
+/// Ordered multi-model failover middleware with independent per-target circuit breakers.
+/// Skips open circuits in 0ms and supports both unary generation and pre-first-token stream failover.
+pub layer Ai.FallbackChain(backups: Vec<Model>, cfg: CircuitBreakerConfig): Ai needs { Ai, std.sys.Clock } {
+    let chain_store: std.sync.Shared<std.sync.Mutex<FallbackChainState>> = chain_state_new(cfg)
+    defer chain_state_shutdown(move chain_store)
+
+    fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
+        let errors: Vec<str> = []
+        let total = 1u64 + backups.len()
+        for idx in 0..total {
+            let is_backup = idx > 0u64
+            let target = if is_backup { backups[idx - 1u64] } else { model }
+            let target_req = if is_backup { adapt_request_for_backup(target, req) } else { req }
+            let model_id = resolve_model_id(target, target_req)
+            let key = model_memo_key(target, model_id)
+            let label = "${ProviderKind.as_str(target.provider)}/$model_id"
+            let now_ms = std.sys.Clock.now() / 1_000_000u64
+            if !chain_allow(chain_store, key, now_ms) {
+                append_chain_error(mut errors, label, "circuit breaker open")
+                continue
+            }
+            match try Ai.generate(target, target_req) {
+                .Ok(resp) => {
+                    chain_record_success(chain_store, key)
+                    let out = move resp
+                    if is_backup {
+                        out.used_fallback = true
+                    }
+                    return move out
+                }
+                .Err(err) => {
+                    if AiError.is_fallback_eligible(err) {
+                        chain_record_failure(chain_store, key, std.sys.Clock.now() / 1_000_000u64)
+                        append_chain_error(mut errors, label, AiError.message(err))
+                    } else {
+                        chain_release_probe(chain_store, key)
+                        fail err
+                    }
+                }
+            }
+        }
+        fail chain_exhausted_error(errors)
+    }
+
+    fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
+        let errors: Vec<str> = []
+        let total = 1u64 + backups.len()
+        for idx in 0..total {
+            let is_backup = idx > 0u64
+            let target = if is_backup { backups[idx - 1u64] } else { model }
+            let target_req = if is_backup { adapt_request_for_backup(target, req) } else { req }
+            let model_id = resolve_model_id(target, target_req)
+            let key = model_memo_key(target, model_id)
+            let label = "${ProviderKind.as_str(target.provider)}/$model_id"
+            let now_ms = std.sys.Clock.now() / 1_000_000u64
+            if !chain_allow(chain_store, key, now_ms) {
+                append_chain_error(mut errors, label, "circuit breaker open")
+                continue
+            }
+            match open_stream_peeked(target, target_req, is_backup) {
+                .Ok(h) => {
+                    chain_record_success(chain_store, key)
+                    return move h
+                }
+                .Err(err) => {
+                    if AiError.is_fallback_eligible(err) {
+                        chain_record_failure(chain_store, key, std.sys.Clock.now() / 1_000_000u64)
+                        append_chain_error(mut errors, label, AiError.message(err))
+                    } else {
+                        chain_release_probe(chain_store, key)
+                        fail err
+                    }
+                }
+            }
+        }
+        fail chain_exhausted_error(errors)
+    }
+
+    fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
+        if pop_handle_pending(mut handle) is .Some(ev) {
+            return .Some(ev)
+        }
         Ai.next_event(mut handle)?
     }
 

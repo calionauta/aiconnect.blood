@@ -891,6 +891,7 @@ pub enum AiError {
     InvalidResponse { message: str, raw: str },
     DecodeFailed { message: str, raw: str },
     ProviderUnavailable { message: str },
+    ReasoningBudgetExhausted { reasoning_tokens: u64, raw: str },
 }
 
 pub fn AiError.message(err: AiError) -> str {
@@ -907,6 +908,7 @@ pub fn AiError.message(err: AiError) -> str {
         .InvalidResponse { message, .. } => message.clone()
         .DecodeFailed { message, .. } => message.clone()
         .ProviderUnavailable { message } => message.clone()
+        .ReasoningBudgetExhausted { reasoning_tokens, .. } => "reasoning budget exhausted ($reasoning_tokens reasoning tokens, empty text)"
     }
 }
 
@@ -922,7 +924,10 @@ pub fn AiError.is_retryable(err: AiError) -> bool {
 pub fn AiError.is_fallback_eligible(err: AiError) -> bool {
     match err {
         .Http { status, retryable, .. } => retryable || status == 429 || status >= 500
-        .Transport { .. } | .StreamProtocol { .. } | .ProviderUnavailable { .. } => true
+        .Transport { .. }
+        | .StreamProtocol { .. }
+        | .ProviderUnavailable { .. }
+        | .ReasoningBudgetExhausted { .. } => true
         .MissingConfig { .. }
         | .InvalidRequest { .. }
         | .Unsupported { .. }
