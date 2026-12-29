@@ -35,6 +35,12 @@ This is a Blood package (`package.blood` + `.blood` files) implementing a multi-
 
 - Use `Ai.Stub` for high-level orchestration tests and `http.Client.Stub`, `std.sys.Clock.Test`, and `std.sys.Env.Fixed` for wire, streaming, retry, and env-resolution tests.
 
+## Compatibility Workarounds
+
+- Isolate temporary Blood-toolchain or `pkg/http` workarounds strictly in `src/compat_*.blood`; never leak them into `src/service.blood`, `src/client.blood`, or `src/transport.blood`.
+- Annotate every workaround with a `BLOOD_COMPAT_WORKAROUND(<version>)` header stating the upstream blocker, a caller kill-switch (if applicable), and the sunset condition.
+- On Blood toolchain upgrades, search for `BLOOD_COMPAT_WORKAROUND` and check whether `src/compat_stream_http.blood` (`HttpTransport`, Blood `0.0.25`) can collapse to a pass-through once upstream `anomalyco/blood` fixes `http.Client.Reactor` `worker_violation` in threaded hosts and makes `http.Tls` `shareable`.
+
 ## Language Convention
 
 - All code, identifiers, filenames, comments, and documentation must be in **English**.
