@@ -1512,3 +1512,211 @@ test "Pricing.ModelsDev sends Accept, User-Agent, and large max_response_bytes b
     }
 }
 
+test "CostBreakdown computes per-component nano-USD and cache savings across OpenAI, DeepSeek, Anthropic, Google, and context tiers" {
+    let cat = aiconnect.PriceCatalog.from_entries([
+        ("openai", "oa-reason", aiconnect.ModelPrice {
+            input_per_mtok: 10.0,
+            output_per_mtok: 20.0,
+            reasoning_per_mtok: .Some(50.0),
+            cache_read_per_mtok: .Some(2.0),
+        }),
+        ("deepseek", "deepseek-chat", aiconnect.ModelPrice {
+            input_per_mtok: 0.28,
+            output_per_mtok: 0.42,
+            cache_read_per_mtok: .Some(0.028),
+        }),
+        ("anthropic", "claude-sonnet-4", aiconnect.ModelPrice {
+            input_per_mtok: 4.0,
+            output_per_mtok: 20.0,
+            cache_read_per_mtok: .Some(1.0),
+            cache_write_per_mtok: .Some(6.0),
+            cache_write_1h_per_mtok: .Some(10.0),
+            tiers: [aiconnect.ContextPriceTier {
+                threshold_tokens: 200_000,
+                input_per_mtok: 8.0,
+                output_per_mtok: 40.0,
+                cache_read_per_mtok: .Some(2.0),
+                cache_write_per_mtok: .Some(12.0),
+            }],
+        }),
+        ("google", "gemini-2.5-flash", aiconnect.ModelPrice {
+            input_per_mtok: 10.0,
+            output_per_mtok: 20.0,
+            cache_read_per_mtok: .Some(2.0),
+        }),
+    ])
+
+    // 1. OpenAI with reasoning split:
+    //    uncached 600*10=6_000k, cache_read 400*2=800k, out 300*20+200*50=16_000k
+    //    savings: 400*(10-2)=3_200k
+    let oa_usage = aiconnect.Usage {
+        input_tokens: 1_000,
+        cache_read_tokens: 400,
+        output_tokens: 500,
+        reasoning_tokens: 200,
+    }
+    let .Some(oa_bd) = aiconnect.PriceCatalog.estimate_breakdown(cat, .OpenAI, "openai", "oa-reason", oa_usage) else {
+        assert false
+        return
+    }
+    assert oa_bd == aiconnect.CostBreakdown {
+        uncached_input_nano_usd: 6_000_000u64,
+        cache_read_nano_usd: 800_000u64,
+        cache_write_nano_usd: 0u64,
+        output_nano_usd: 16_000_000u64,
+        total_nano_usd: 22_800_000u64,
+        cache_savings_nano_usd: 3_200_000u64,
+    }
+    assert aiconnect.PriceCatalog.estimate(cat, .OpenAI, "openai", "oa-reason", oa_usage)
+        == .Some(aiconnect.Cost.estimated(oa_bd.total_nano_usd))
+
+    // 2. DeepSeek via wire decode (prompt_cache_hit_tokens):
+    //    uncached 2_000*0.28=560k, cache_read 8_000*0.028=224k, out 500*0.42=210k
+    //    savings: 8_000*(0.28-0.028)=2_016k
+    let ds_json = r#"{"id":"ds-1","model":"deepseek-chat","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10000,"completion_tokens":500,"total_tokens":10500,"prompt_cache_hit_tokens":8000}}"#
+    let ds_resp = match aiconnect.openai.decode_response(ds_json, "deepseek-chat", "compat") {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert ds_resp.usage.cache_read_tokens == 8_000u64
+    let .Some(ds_bd) = aiconnect.PriceCatalog.estimate_breakdown(cat, .Compat, "deepseek", "deepseek-chat", ds_resp.usage) else {
+        assert false
+        return
+    }
+    assert ds_bd == aiconnect.CostBreakdown {
+        uncached_input_nano_usd: 560_000u64,
+        cache_read_nano_usd: 224_000u64,
+        cache_write_nano_usd: 0u64,
+        output_nano_usd: 210_000u64,
+        total_nano_usd: 994_000u64,
+        cache_savings_nano_usd: 2_016_000u64,
+    }
+
+    // 3. Anthropic with explicit 5m + 1h cache writes:
+    //    uncached 1_000*4=4_000k, cr 500*1=500k, cw 100*6+200*10=2_600k, out 400*20=8_000k
+    //    savings: 500*(4-1)=1_500k
+    let ant_usage = aiconnect.Usage {
+        input_tokens: 1_000,
+        cache_read_tokens: 500,
+        cache_write_tokens: 300,
+        cache_write_5m_tokens: 100,
+        cache_write_1h_tokens: 200,
+        output_tokens: 400,
+    }
+    let .Some(ant_bd) = aiconnect.PriceCatalog.estimate_breakdown(cat, .Anthropic, "anthropic", "claude-sonnet-4", ant_usage) else {
+        assert false
+        return
+    }
+    assert ant_bd == aiconnect.CostBreakdown {
+        uncached_input_nano_usd: 4_000_000u64,
+        cache_read_nano_usd: 500_000u64,
+        cache_write_nano_usd: 2_600_000u64,
+        output_nano_usd: 8_000_000u64,
+        total_nano_usd: 15_100_000u64,
+        cache_savings_nano_usd: 1_500_000u64,
+    }
+
+    // 4. Anthropic >200k context tier (prompt_total includes cache read/write):
+    //    uncached 100_000*8=800_000k, cr 100_000*2=200_000k, cw 1*12=12k, out 10*40=400k
+    //    savings: 100_000*(8-2)=600_000k
+    let ant_tier = aiconnect.Usage {
+        input_tokens: 100_000,
+        cache_read_tokens: 100_000,
+        cache_write_tokens: 1,
+        output_tokens: 10,
+    }
+    let .Some(ant_tier_bd) = aiconnect.PriceCatalog.estimate_breakdown(cat, .Anthropic, "anthropic", "claude-sonnet-4", ant_tier) else {
+        assert false
+        return
+    }
+    assert ant_tier_bd == aiconnect.CostBreakdown {
+        uncached_input_nano_usd: 800_000_000u64,
+        cache_read_nano_usd: 200_000_000u64,
+        cache_write_nano_usd: 12_000u64,
+        output_nano_usd: 400_000u64,
+        total_nano_usd: 1_000_412_000u64,
+        cache_savings_nano_usd: 600_000_000u64,
+    }
+
+    // 5. Google includes thoughtsTokenCount inside output_nano_usd:
+    //    uncached 800*10=8_000k, cr 200*2=400k, out (300+150)*20=9_000k
+    //    savings: 200*(10-2)=1_600k
+    let gem_usage = aiconnect.Usage {
+        input_tokens: 1_000,
+        cache_read_tokens: 200,
+        output_tokens: 300,
+        reasoning_tokens: 150,
+    }
+    let .Some(gem_bd) = aiconnect.PriceCatalog.estimate_breakdown(cat, .Google, "google", "gemini-2.5-flash", gem_usage) else {
+        assert false
+        return
+    }
+    assert gem_bd == aiconnect.CostBreakdown {
+        uncached_input_nano_usd: 8_000_000u64,
+        cache_read_nano_usd: 400_000u64,
+        cache_write_nano_usd: 0u64,
+        output_nano_usd: 9_000_000u64,
+        total_nano_usd: 17_400_000u64,
+        cache_savings_nano_usd: 1_600_000u64,
+    }
+
+    // 6. CostBreakdown.add (including saturation), usd helpers, and Pricing.Static.estimate_breakdown.
+    let sum = aiconnect.CostBreakdown.add(oa_bd, gem_bd)
+    assert sum == aiconnect.CostBreakdown {
+        uncached_input_nano_usd: 14_000_000u64,
+        cache_read_nano_usd: 1_200_000u64,
+        cache_write_nano_usd: 0u64,
+        output_nano_usd: 25_000_000u64,
+        total_nano_usd: 40_200_000u64,
+        cache_savings_nano_usd: 4_800_000u64,
+    }
+    assert aiconnect.CostBreakdown.total_usd(sum) == 0.0402
+    assert aiconnect.CostBreakdown.cache_savings_usd(sum) == 0.0048
+    let sat = aiconnect.CostBreakdown.add(
+        aiconnect.CostBreakdown { total_nano_usd: std.u64.MAX - 5u64, cache_savings_nano_usd: std.u64.MAX },
+        aiconnect.CostBreakdown { total_nano_usd: 10u64, cache_savings_nano_usd: 1u64 },
+    )
+    assert sat.total_nano_usd == std.u64.MAX
+    assert sat.cache_savings_nano_usd == std.u64.MAX
+
+    provide {
+        aiconnect.Pricing.Static(cat),
+    } {
+        assert aiconnect.Pricing.estimate_breakdown(.OpenAI, "openai", "oa-reason", oa_usage) == .Some(oa_bd)
+        assert aiconnect.Pricing.estimate_breakdown(.Anthropic, "anthropic", "claude-sonnet-4", ant_usage) == .Some(ant_bd)
+        assert aiconnect.Pricing.estimate_breakdown(.Google, "google", "missing-model", gem_usage) is .None
+    }
+}
+
+test "Pricing.ModelsDev.estimate_breakdown fetches lazily and matches estimate total" {
+    let body = r#"{"openai":{"env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai","models":{"m1":{"cost":{"input":10.0,"output":20.0,"cache_read":2.0}}}}}"#
+    let u = aiconnect.Usage { input_tokens: 1_000, cache_read_tokens: 500, output_tokens: 200 }
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(.empty()),
+        SeqHttp([SeqReply { status: 200, body }]),
+        aiconnect.Pricing.ModelsDev(aiconnect.ModelsDevConfig { url: "https://models.dev.test/api.json" }),
+    } {
+        std.sys.Clock.TestControl.reset()
+        let .Some(bd) = aiconnect.Pricing.estimate_breakdown(.OpenAI, "openai", "m1", u) else {
+            assert false
+            return
+        }
+        assert bd == aiconnect.CostBreakdown {
+            uncached_input_nano_usd: 5_000_000u64,
+            cache_read_nano_usd: 1_000_000u64,
+            cache_write_nano_usd: 0u64,
+            output_nano_usd: 4_000_000u64,
+            total_nano_usd: 10_000_000u64,
+            cache_savings_nano_usd: 4_000_000u64,
+        }
+        assert aiconnect.Pricing.estimate(.OpenAI, "openai", "m1", u)
+            == .Some(aiconnect.Cost.estimated(bd.total_nano_usd))
+        assert http.ClientStubCtrl.requests().len() == 1
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+

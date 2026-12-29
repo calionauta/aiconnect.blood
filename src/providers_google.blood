@@ -173,14 +173,17 @@ pub fn encode_request(
     let msgs = aiconnect.normalize_tool_messages(req.messages)
     let w = std.json.Writer.new()
     w.begin_object()
-    if !req.cached_content.trim().is_empty() {
+    let has_cached_content = !req.cached_content.trim().is_empty()
+    if has_cached_content {
         w.field_str("cachedContent", req.cached_content.trim())
     }
-    if !req.system.trim().is_empty() {
+    if !has_cached_content && !req.system.trim().is_empty() {
         write_google_system(mut w, req.system)
     }
     write_google_contents(mut w, msgs)
-    write_google_tools(mut w, req.tools)
+    if !has_cached_content {
+        write_google_tools(mut w, req.tools)
+    }
     write_google_tool_choice(mut w, req.tool_choice)
     write_google_generation_config(mut w, model, caps, req)
     w.end_object()

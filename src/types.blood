@@ -1039,6 +1039,40 @@ pub fn Cost.estimated(nano_usd: u64) -> Cost {
     }
 }
 
+/// Per-component monetary breakdown of a request cost, stored in integer nano-USD.
+/// `output_nano_usd` includes reasoning tokens.
+@derive(Eq, Show, Copy)
+pub struct CostBreakdown {
+    pub uncached_input_nano_usd: u64 = 0,
+    pub cache_read_nano_usd: u64 = 0,
+    pub cache_write_nano_usd: u64 = 0,
+    pub output_nano_usd: u64 = 0,
+    pub total_nano_usd: u64 = 0,
+    pub cache_savings_nano_usd: u64 = 0,
+}
+
+/// Sum two `CostBreakdown` values component-wise using saturating arithmetic.
+pub fn CostBreakdown.add(a: CostBreakdown, b: CostBreakdown) -> CostBreakdown {
+    CostBreakdown {
+        uncached_input_nano_usd: sat_add_u64(a.uncached_input_nano_usd, b.uncached_input_nano_usd),
+        cache_read_nano_usd: sat_add_u64(a.cache_read_nano_usd, b.cache_read_nano_usd),
+        cache_write_nano_usd: sat_add_u64(a.cache_write_nano_usd, b.cache_write_nano_usd),
+        output_nano_usd: sat_add_u64(a.output_nano_usd, b.output_nano_usd),
+        total_nano_usd: sat_add_u64(a.total_nano_usd, b.total_nano_usd),
+        cache_savings_nano_usd: sat_add_u64(a.cache_savings_nano_usd, b.cache_savings_nano_usd),
+    }
+}
+
+/// Total estimated cost expressed in USD.
+pub fn CostBreakdown.total_usd(b: CostBreakdown) -> f64 {
+    std.u64.to_f64(b.total_nano_usd) / 1_000_000_000.0
+}
+
+/// Estimated savings from cache reads versus uncached input rates, expressed in USD.
+pub fn CostBreakdown.cache_savings_usd(b: CostBreakdown) -> f64 {
+    std.u64.to_f64(b.cache_savings_nano_usd) / 1_000_000_000.0
+}
+
 /// Merge two optional costs across multi-step calls, degrading to `.Partial` when only one step has a cost.
 pub fn Cost.merge(a: Option<Cost>, b: Option<Cost>) -> Option<Cost> {
     match (a, b) {

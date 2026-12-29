@@ -1,0 +1,361 @@
+namespace aiconnect
+
+/// Configuration for the `Ai.GooglePrefixCache` explicit Gemini context-caching middleware.
+@derive(Eq, Show, Copy)
+pub struct GooglePrefixCacheConfig {
+    pub ttl_seconds: u64 = 3_600,
+    pub refresh_margin_ms: u64 = 120_000,
+    pub min_system_bytes: u64 = 4_096,
+    pub negative_ttl_ms: u64 = 300_000,
+    pub enabled: bool = true,
+}
+
+pub fn GooglePrefixCacheConfig.default() -> GooglePrefixCacheConfig {
+    GooglePrefixCacheConfig {}
+}
+
+pub fn GooglePrefixCacheConfig.disabled() -> GooglePrefixCacheConfig {
+    GooglePrefixCacheConfig { enabled: false }
+}
+
+priv struct PrefixCacheEntry {
+    name: str = "",
+    expires_at_ms: u64 = 0,
+    negative_until_ms: u64 = 0,
+}
+
+priv struct PrefixCacheState {
+    entries: Map<str, PrefixCacheEntry>,
+}
+
+priv enum CacheLookup {
+    Hit(str),
+    Cooldown,
+    Miss,
+}
+
+priv fn prefix_cache_state_new() -> std.sync.Shared<std.sync.Mutex<PrefixCacheState>> {
+    std.sync.Shared.new_mutex<PrefixCacheState>(PrefixCacheState {
+        entries: Map.new<str, PrefixCacheEntry>(),
+    })
+}
+
+priv fn prefix_cache_state_shutdown(move store: std.sync.Shared<std.sync.Mutex<PrefixCacheState>>) {
+    std.sync.Shared.release_mutex<PrefixCacheState>(move store)
+}
+
+priv fn cache_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn cache_model_id(model: Model, req: GenerateRequest) -> str {
+    if !req.model_override.trim().is_empty() {
+        req.model_override.trim().clone()
+    } else {
+        model.model.trim().clone()
+    }
+}
+
+priv fn should_use_prefix_cache(cfg: GooglePrefixCacheConfig, model: Model, req: GenerateRequest) -> bool {
+    cfg.enabled
+        && model.provider == .Google
+        && req.prompt_caching
+        && req.cached_content.trim().is_empty()
+        && req.system.len() >= cfg.min_system_bytes
+}
+
+@overflow(wrap)
+priv fn fnv1a_update(seed: u64, bytes: [u8]) -> u64 {
+    let h = seed
+    for i in 0..bytes.len() {
+        h = (h ^ std.u8.to_u64(bytes[i])) * 0x0000_0100_0000_01b3u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fnv1a_feed_field(seed: u64, s: str) -> u64 {
+    let raw = std.bytes.of_str(s)
+    let h = (seed ^ raw.len()) * 0x0000_0100_0000_01b3u64
+    h = fnv1a_update(h, raw.view_of())
+    (h ^ 0xffu64) * 0x0000_0100_0000_01b3u64
+}
+
+priv fn push_hex_u64(mut out: std.text.Builder, val: u64) {
+    let digits = "0123456789abcdef"
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = (val >> shift) & 0x0fu64
+        out.push_str(digits[nib..nib + 1u64])
+    }
+}
+
+priv fn cmp_str(a: str, b: str) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn canonicalize_json(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                out.push(canonicalize_json(items.get(i)))
+            }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let idxs: Vec<u64> = []
+            for i in 0..n {
+                idxs.push(i)
+            }
+            idxs.sort_by(|a, b| cmp_str(keys.get(a), keys.get(b)))
+            let out_keys = std.buf.new<str>()
+            let out_vals = std.buf.new<std.json.Value>()
+            for i in 0..idxs.len() {
+                let idx = idxs[i]
+                out_keys.push(keys.get(idx).clone())
+                out_vals.push(canonicalize_json(values.get(idx)))
+            }
+            .Object { keys: out_keys, values: out_vals }
+        }
+        other => other.clone()
+    }
+}
+
+priv fn normalize_tools_json(tools: Vec<ToolDef>) -> str {
+    if tools.is_empty() {
+        return "[]"
+    }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..tools.len() {
+        let td = tools[i]
+        w.begin_object()
+        w.field_str("description", td.description)
+        w.field_str("name", td.name)
+        match try std.json.Value.parse(td.parameters_json) {
+            .Ok(sv) => aiconnect.json.write_raw_or_empty_obj(
+                mut w,
+                "parameters",
+                std.json.Value.encode(canonicalize_json(sv)),
+            )
+            .Err(_) => w.field_str("parameters", td.parameters_json)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn build_prefix_cache_key(base_url: str, model_id: str, system: str, tools: Vec<ToolDef>) -> str {
+    let tools_json = normalize_tools_json(tools)
+    let h1 = 0xcbf2_9ce4_8422_2325u64
+    let h2 = 0x8422_2325_cbf2_9ce4u64
+    h1 = fnv1a_feed_field(h1, base_url)
+    h1 = fnv1a_feed_field(h1, model_id)
+    h1 = fnv1a_feed_field(h1, system)
+    h1 = fnv1a_feed_field(h1, tools_json)
+    h2 = fnv1a_feed_field(h2, tools_json)
+    h2 = fnv1a_feed_field(h2, system)
+    h2 = fnv1a_feed_field(h2, model_id)
+    h2 = fnv1a_feed_field(h2, base_url)
+    let out = std.text.Builder.new()
+    push_hex_u64(mut out, h1)
+    push_hex_u64(mut out, h2)
+    out.finish()
+}
+
+priv fn lookup_prefix_cache(
+    store: view std.sync.Shared<std.sync.Mutex<PrefixCacheState>>,
+    key: str,
+    now_ms: u64,
+    refresh_margin_ms: u64,
+) -> CacheLookup {
+    std.sync.Shared.with_mutex<PrefixCacheState, CacheLookup>(
+        store,
+        |mut st: PrefixCacheState| -> CacheLookup {
+            let .Some(entry) = st.entries.get_cloned_str(key) else { return .Miss }
+            if entry.name.is_empty() {
+                if now_ms < entry.negative_until_ms {
+                    return .Cooldown
+                }
+                return .Miss
+            }
+            let refresh_at = std.u64.saturating_add(now_ms, refresh_margin_ms)
+            if entry.expires_at_ms > refresh_at {
+                return .Hit(entry.name.clone())
+            }
+            .Miss
+        },
+    )
+}
+
+priv fn store_prefix_cache_hit(
+    store: view std.sync.Shared<std.sync.Mutex<PrefixCacheState>>,
+    key: str,
+    name: str,
+    expires_at_ms: u64,
+) {
+    std.sync.Shared.with_mutex<PrefixCacheState, ()>(
+        store,
+        |mut st: PrefixCacheState| {
+            st.entries.insert(key.clone(), PrefixCacheEntry {
+                name: name.clone(),
+                expires_at_ms,
+                negative_until_ms: 0u64,
+            })
+        },
+    )
+}
+
+priv fn store_prefix_cache_negative(
+    store: view std.sync.Shared<std.sync.Mutex<PrefixCacheState>>,
+    key: str,
+    negative_until_ms: u64,
+) {
+    std.sync.Shared.with_mutex<PrefixCacheState, ()>(
+        store,
+        |mut st: PrefixCacheState| {
+            st.entries.insert(key.clone(), PrefixCacheEntry {
+                name: "",
+                expires_at_ms: 0u64,
+                negative_until_ms,
+            })
+        },
+    )
+}
+
+priv fn evict_prefix_cache(
+    store: view std.sync.Shared<std.sync.Mutex<PrefixCacheState>>,
+    key: str,
+) {
+    std.sync.Shared.with_mutex<PrefixCacheState, ()>(
+        store,
+        |mut st: PrefixCacheState| {
+            let _ = st.entries.remove(key)
+        },
+    )
+}
+
+priv fn is_stale_cached_content_error(err: AiError) -> bool {
+    let .Http { status, message, .. } = err else { return false }
+    if status != 404u16 && status != 400u16 {
+        return false
+    }
+    let lower = lower_ascii(message)
+    lower.contains("cachedcontent")
+        || lower.contains("cached_content")
+        || lower.contains("cached content")
+        || lower.contains("expired")
+        || lower.contains("not found")
+}
+
+priv fn resolve_prefix_cache_name(
+    store: view std.sync.Shared<std.sync.Mutex<PrefixCacheState>>,
+    cfg: GooglePrefixCacheConfig,
+    model: Model,
+    req: GenerateRequest,
+    key: str,
+    model_id: str,
+) -> Option<str> needs { http.Client, std.sys.Clock } {
+    let now_ms = cache_now_ms()
+    match lookup_prefix_cache(store, key, now_ms, cfg.refresh_margin_ms) {
+        .Hit(name) => return .Some(name)
+        .Cooldown => return .None
+        .Miss => ()
+    }
+    let spec = CachedContentSpec {
+        model: model_id.clone(),
+        system: req.system.clone(),
+        tools: req.tools.clone(),
+        ttl_seconds: cfg.ttl_seconds,
+    }
+    match try aiconnect.google.create_cached_content(model, spec) {
+        .Ok(info) => {
+            let done_ms = cache_now_ms()
+            let ttl_ms = std.u64.saturating_mul(cfg.ttl_seconds, 1_000u64)
+            let expires_at_ms = std.u64.saturating_add(done_ms, ttl_ms)
+            store_prefix_cache_hit(store, key, info.name, expires_at_ms)
+            .Some(info.name)
+        }
+        .Err(_) => {
+            let done_ms = cache_now_ms()
+            let until_ms = std.u64.saturating_add(done_ms, cfg.negative_ttl_ms)
+            store_prefix_cache_negative(store, key, until_ms)
+            .None
+        }
+    }
+}
+
+priv fn prepare_cached_request(req: GenerateRequest, cache_name: str) -> GenerateRequest {
+    let out = req.clone()
+    out.cached_content = cache_name.clone()
+    out
+}
+
+/// Middleware layer that lazily manages explicit Gemini `cachedContents` resources
+/// keyed by `(base_url, model, system, normalized_tools_json)` with auto-refresh,
+/// negative cooldown on create failures, and one-shot inline fallback on stale 404/400.
+pub layer Ai.GooglePrefixCache(cfg: GooglePrefixCacheConfig): Ai needs { Ai, http.Client, std.sys.Clock } {
+    let store: std.sync.Shared<std.sync.Mutex<PrefixCacheState>> = prefix_cache_state_new()
+    defer prefix_cache_state_shutdown(move store)
+
+    fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
+        if !should_use_prefix_cache(cfg, model, req) {
+            return Ai.generate(model, req)?
+        }
+        let model_id = cache_model_id(model, req)
+        let key = build_prefix_cache_key(Model.effective_base_url(model), model_id, req.system, req.tools)
+        let .Some(cache_name) = resolve_prefix_cache_name(store, cfg, model, req, key, model_id) else {
+            return Ai.generate(model, req)?
+        }
+        let cached_req = prepare_cached_request(req, cache_name)
+        match try Ai.generate(model, cached_req) {
+            .Ok(resp) => move resp
+            .Err(err) => {
+                if is_stale_cached_content_error(err) {
+                    evict_prefix_cache(store, key)
+                    return Ai.generate(model, req)?
+                }
+                fail err
+            }
+        }
+    }
+
+    fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
+        if !should_use_prefix_cache(cfg, model, req) {
+            return Ai.open_stream(model, req)?
+        }
+        let model_id = cache_model_id(model, req)
+        let key = build_prefix_cache_key(Model.effective_base_url(model), model_id, req.system, req.tools)
+        let .Some(cache_name) = resolve_prefix_cache_name(store, cfg, model, req, key, model_id) else {
+            return Ai.open_stream(model, req)?
+        }
+        let cached_req = prepare_cached_request(req, cache_name)
+        match try Ai.open_stream(model, cached_req) {
+            .Ok(h) => move h
+            .Err(err) => {
+                if is_stale_cached_content_error(err) {
+                    evict_prefix_cache(store, key)
+                    return Ai.open_stream(model, req)?
+                }
+                fail err
+            }
+        }
+    }
+
+    fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
+        Ai.next_event(mut handle)?
+    }
+
+    fn close_stream(move handle: StreamHandle) {
+        Ai.close_stream(move handle)
+    }
+}

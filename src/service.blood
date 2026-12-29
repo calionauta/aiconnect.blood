@@ -205,7 +205,8 @@ priv const MAX_QUIRK_ADAPTATIONS: u64 = 3u64
 
 @derive(Eq, Show, Copy)
 priv struct ModelQuirks {
-    no_cache_fields: bool = false,
+    no_cache_key: bool = false,
+    no_cache_retention: bool = false,
     no_json_schema: bool = false,
     no_json_mode: bool = false,
     use_max_completion_tokens: bool = false,
@@ -216,7 +217,8 @@ priv struct ModelQuirks {
 
 priv fn merge_quirks(a: ModelQuirks, b: ModelQuirks) -> ModelQuirks {
     ModelQuirks {
-        no_cache_fields: a.no_cache_fields || b.no_cache_fields,
+        no_cache_key: a.no_cache_key || b.no_cache_key,
+        no_cache_retention: a.no_cache_retention || b.no_cache_retention,
         no_json_schema: a.no_json_schema || b.no_json_schema,
         no_json_mode: a.no_json_mode || b.no_json_mode,
         use_max_completion_tokens: a.use_max_completion_tokens || b.use_max_completion_tokens,
@@ -407,6 +409,7 @@ priv fn encode_provider_request(
                 aiconnect.openai.EncodeOptions {
                     stream,
                     omit_stream_options: quirks.no_stream_options,
+                    provider: model.provider,
                 },
             ),
             "",
@@ -740,8 +743,10 @@ priv fn request_mentions_json(req: GenerateRequest) -> bool {
 
 priv fn apply_quirks_to_request(req: GenerateRequest, quirks: ModelQuirks) -> GenerateRequest {
     let out = req.clone()
-    if quirks.no_cache_fields {
+    if quirks.no_cache_key {
         out.prompt_cache_key = ""
+    }
+    if quirks.no_cache_retention {
         out.prompt_cache_retention = ""
     }
     if quirks.no_temperature {
@@ -780,12 +785,14 @@ priv fn detect_quirk_adaptation(
     let .Some((memoize, message)) = extract_quirk_error_info(err) else { return .None }
     let lower = lower_ascii(message)
     let require_phrase = !memoize
-    if !current.no_cache_fields
-        && (!req.prompt_cache_key.trim().is_empty() || !req.prompt_cache_retention.trim().is_empty())
-        && (param_matches(lower, "prompt_cache_key", require_phrase)
-            || param_matches(lower, "prompt_cache_retention", require_phrase))
-    {
-        return .Some((ModelQuirks { no_cache_fields: true }, memoize))
+    let drop_key = !current.no_cache_key
+        && !req.prompt_cache_key.trim().is_empty()
+        && param_matches(lower, "prompt_cache_key", require_phrase)
+    let drop_retention = !current.no_cache_retention
+        && !req.prompt_cache_retention.trim().is_empty()
+        && param_matches(lower, "prompt_cache_retention", require_phrase)
+    if drop_key || drop_retention {
+        return .Some((ModelQuirks { no_cache_key: drop_key, no_cache_retention: drop_retention }, memoize))
     }
     if stream && !current.no_stream_options && param_matches(lower, "stream_options", require_phrase) {
         return .Some((ModelQuirks { no_stream_options: true }, memoize))

@@ -3249,7 +3249,7 @@ test "Ai.Negotiate adapts and memoizes cache fields, json_schema to json_mode, m
         assert r1.text == "ok1"
         assert r1.attempts == 2u64
 
-        // Turn 2: memoized quirk strips both fields before sending (1 round-trip, 0 retries).
+        // Turn 2: memoized quirk strips only prompt_cache_key before sending (retention preserved).
         let r2 = aiconnect.generate_text(m, req)?
         assert r2.text == "ok2"
         assert r2.attempts == 1u64
@@ -3261,10 +3261,10 @@ test "Ai.Negotiate adapts and memoizes cache fields, json_schema to json_mode, m
         assert json_get(b0, "prompt_cache_retention").as_str() == .Some("24h")
         let b1 = parse_req_json(sent[1])
         assert !json_has(b1, "prompt_cache_key")
-        assert !json_has(b1, "prompt_cache_retention")
+        assert json_get(b1, "prompt_cache_retention").as_str() == .Some("24h")
         let b2 = parse_req_json(sent[2])
         assert !json_has(b2, "prompt_cache_key")
-        assert !json_has(b2, "prompt_cache_retention")
+        assert json_get(b2, "prompt_cache_retention").as_str() == .Some("24h")
         assert http.ClientStubCtrl.open_body_count() == 0
     }
 
@@ -4382,6 +4382,307 @@ test "HttpTransportConfig.local_gateway preset enables cleartext and delegates h
             .Err(_) => assert false
         }
         assert http.ClientStubCtrl.request_count() == 2
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "Google encode_request omits systemInstruction and tools when cachedContent is set while preserving toolConfig and generationConfig" {
+    let req = aiconnect.GenerateRequest.prompt("run tool")
+        .with_system("stable system instruction")
+        .with_cached_content("cachedContents/precomputed-1")
+        .with_tools([aiconnect.ToolDef {
+            name: "lookup",
+            description: "Lookup docs",
+            parameters_json: r#"{"type":"object","properties":{"q":{"type":"string"}}}"#,
+        }])
+        .with_tool_choice(.Required)
+        .with_temperature(0.2)
+        .with_max_tokens(128)
+    let encoded = aiconnect.google.encode_request("gemini-2.5-flash", aiconnect.ModelCapabilities.for_model(.Google, "gemini-2.5-flash"), req)
+    let body = std.json.Value.parse(encoded)?
+    assert json_get(body, "cachedContent").as_str() == .Some("cachedContents/precomputed-1")
+    assert !json_has(body, "systemInstruction")
+    assert !json_has(body, "tools")
+    assert json_has(body, "contents")
+    assert json_has(body, "toolConfig")
+    assert json_has(body, "generationConfig")
+}
+
+test "Ai.GooglePrefixCache passes through ineligible calls, creates once, reuses across unary and stream, refreshes near expiry, degrades with negative cooldown, and retries inline on stale 404" {
+    let big_sys = "system-prefix-for-google-cache-test-0123456789"
+    let tool_a = aiconnect.ToolDef {
+        name: "lookup",
+        description: "Find item",
+        parameters_json: r#"{"type":"object","properties":{"b":{"type":"string"},"a":{"type":"number"}}}"#,
+    }
+    let tool_a_reordered = aiconnect.ToolDef {
+        name: "lookup",
+        description: "Find item",
+        parameters_json: r#"{"properties":{"a":{"type":"number"},"b":{"type":"string"}},"type":"object"}"#,
+    }
+    let gem_ok = r#"{"responseId":"g1","candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":5,"totalTokenCount":55,"cachedContentTokenCount":40}}"#
+    let gem_sse = "data: {\"responseId\":\"gs1\",\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"stream-ok\"}]}}],\"usageMetadata\":{\"promptTokenCount\":50,\"candidatesTokenCount\":5,\"totalTokenCount\":55,\"cachedContentTokenCount\":40}}\n\n"
+    let cache_c1 = r#"{"name":"cachedContents/c1","model":"models/gemini-2.5-flash","expireTime":"2027-01-01T00:00:00Z","usageMetadata":{"totalTokenCount":120}}"#
+    let cache_c2 = r#"{"name":"cachedContents/c2","model":"models/gemini-2.5-flash","expireTime":"2027-01-01T01:00:00Z","usageMetadata":{"totalTokenCount":120}}"#
+    let cache_c3 = r#"{"name":"cachedContents/c3","model":"models/gemini-2.5-flash","expireTime":"2027-01-01T02:00:00Z","usageMetadata":{"totalTokenCount":120}}"#
+    let cfg = aiconnect.GooglePrefixCacheConfig {
+        ttl_seconds: 600,
+        refresh_margin_ms: 120_000,
+        min_system_bytes: 16,
+        negative_ttl_ms: 300_000,
+        enabled: true,
+    }
+    let gem = aiconnect.Model.new(.Google, "gemini-2.5-flash").with_api_key("gk").with_max_retries(0).build()?
+    let oa = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk").with_max_retries(0).build()?
+    let oa_ok = r#"{"id":"oa1","model":"gpt-4o-mini","choices":[{"message":{"role":"assistant","content":"oa"},"finish_reason":"stop"}]}"#
+
+    // 1. Pass-through cases: disabled, non-Google, !prompt_caching, explicit cached_content, short system.
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: gem_ok.clone() },
+            SeqReply { status: 200, body: oa_ok },
+            SeqReply { status: 200, body: gem_ok.clone() },
+            SeqReply { status: 200, body: gem_ok.clone() },
+            SeqReply { status: 200, body: gem_ok.clone() },
+        ]),
+        aiconnect.Ai.Live,
+        aiconnect.Ai.GooglePrefixCache(aiconnect.GooglePrefixCacheConfig.disabled()),
+    } {
+        std.sys.Clock.TestControl.reset()
+        let _ = aiconnect.generate_text(gem, aiconnect.GenerateRequest.prompt("p").with_system(big_sys).with_prompt_caching(true))?
+        let _ = aiconnect.generate_text(oa, aiconnect.GenerateRequest.prompt("p").with_system(big_sys).with_prompt_caching(true))?
+        let _ = aiconnect.generate_text(gem, aiconnect.GenerateRequest.prompt("p").with_system(big_sys))?
+        let _ = aiconnect.generate_text(gem, aiconnect.GenerateRequest.prompt("p").with_system(big_sys).with_prompt_caching(true).with_cached_content("cachedContents/manual"))?
+        let _ = aiconnect.generate_text(gem, aiconnect.GenerateRequest.prompt("p").with_system("tiny").with_prompt_caching(true))?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 5
+        for i in 0..sent.len() {
+            assert !sent[i].url.contains("/cachedContents")
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 2. Create once, reuse across unary + stream (canonicalized tool JSON), refresh at ttl - refresh_margin,
+    //    evict + retry inline on stale 404 (unary + stream).
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: cache_c1.clone() },
+            SeqReply { status: 200, body: gem_ok.clone() },
+            SeqReply { status: 200, body: gem_sse.clone(), headers: [("content-type", "text/event-stream")] },
+            // Still valid 1ms before refresh threshold (480_000 - 1 = 479_999)
+            SeqReply { status: 200, body: gem_ok.clone() },
+            // At 480_000ms: refresh triggers c2
+            SeqReply { status: 200, body: cache_c2 },
+            SeqReply { status: 200, body: gem_ok.clone() },
+            // Downstream 404 mentioning cachedContent -> evict & retry once inline
+            SeqReply { status: 404, body: r#"{"error":{"message":"CachedContent cachedContents/c2 not found"}}"# },
+            SeqReply { status: 200, body: gem_ok.clone() },
+            // Next call creates c3; stream hits 400 expired -> evict & retry stream once inline
+            SeqReply { status: 200, body: cache_c3 },
+            SeqReply { status: 400, body: r#"{"error":{"message":"cached content expired"}}"# },
+            SeqReply { status: 200, body: gem_sse, headers: [("content-type", "text/event-stream")] },
+        ]),
+        aiconnect.Ai.Live,
+        aiconnect.Ai.GooglePrefixCache(cfg),
+    } {
+        std.sys.Clock.TestControl.reset()
+        let req1 = aiconnect.GenerateRequest.prompt("u1").with_system(big_sys).with_tools([tool_a]).with_prompt_caching(true)
+        let req2 = aiconnect.GenerateRequest.prompt("s1").with_system(big_sys).with_tools([tool_a_reordered]).with_prompt_caching(true)
+        let _ = aiconnect.generate_text(gem, req1)?
+        let rs = aiconnect.stream_text(gem, req2, |_| true)?
+        assert rs.text == "stream-ok"
+
+        std.sys.Clock.TestControl.advance(std.time.millis(479_999))
+        let _ = aiconnect.generate_text(gem, req1)?
+
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        let _ = aiconnect.generate_text(gem, req1)?
+
+        // Stale 404 triggers eviction + inline retry
+        let _ = aiconnect.generate_text(gem, req1)?
+        // Evicted entry re-creates c3, then stream hits 400 expired -> inline retry
+        let rs2 = aiconnect.stream_text(gem, req2, |_| true)?
+        assert rs2.text == "stream-ok"
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 11
+        assert sent[0].url.ends_with("/v1beta/cachedContents")
+        let gen1 = parse_req_json(sent[1])
+        assert json_get(gen1, "cachedContent").as_str() == .Some("cachedContents/c1")
+        assert !json_has(gen1, "systemInstruction")
+        assert !json_has(gen1, "tools")
+        let gen2 = parse_req_json(sent[2])
+        assert json_get(gen2, "cachedContent").as_str() == .Some("cachedContents/c1")
+        assert !json_has(gen2, "systemInstruction")
+        assert !json_has(gen2, "tools")
+        let gen3 = parse_req_json(sent[3])
+        assert json_get(gen3, "cachedContent").as_str() == .Some("cachedContents/c1")
+        assert sent[4].url.ends_with("/v1beta/cachedContents")
+        let gen4 = parse_req_json(sent[5])
+        assert json_get(gen4, "cachedContent").as_str() == .Some("cachedContents/c2")
+        // Inline retry after 404 restores systemInstruction and tools and omits cachedContent
+        let retry_inline = parse_req_json(sent[7])
+        assert !json_has(retry_inline, "cachedContent")
+        assert json_has(retry_inline, "systemInstruction")
+        assert json_has(retry_inline, "tools")
+        assert sent[8].url.ends_with("/v1beta/cachedContents")
+        let stream_inline = parse_req_json(sent[10])
+        assert !json_has(stream_inline, "cachedContent")
+        assert json_has(stream_inline, "systemInstruction")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 3. Failed create_cached_content records negative cooldown and forwards inline transparently.
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 500, body: r#"{"error":{"message":"cache service down"}}"# },
+            SeqReply { status: 200, body: gem_ok.clone() },
+            SeqReply { status: 200, body: gem_ok.clone() },
+            SeqReply { status: 200, body: cache_c1 },
+            SeqReply { status: 200, body: gem_ok },
+        ]),
+        aiconnect.Ai.Live,
+        aiconnect.Ai.GooglePrefixCache(cfg),
+    } {
+        std.sys.Clock.TestControl.reset()
+        let req = aiconnect.GenerateRequest.prompt("p").with_system(big_sys).with_prompt_caching(true)
+        let _ = aiconnect.generate_text(gem, req)?
+        std.sys.Clock.TestControl.advance(std.time.millis(299_999))
+        let _ = aiconnect.generate_text(gem, req)?
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        let _ = aiconnect.generate_text(gem, req)?
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 5
+        assert sent[0].url.ends_with("/v1beta/cachedContents")
+        assert !json_has(parse_req_json(sent[1]), "cachedContent")
+        assert json_has(parse_req_json(sent[1]), "systemInstruction")
+        // During cooldown: no create attempt
+        assert !sent[2].url.ends_with("/v1beta/cachedContents")
+        assert !json_has(parse_req_json(sent[2]), "cachedContent")
+        // After cooldown expires: retries create and uses cachedContent
+        assert sent[3].url.ends_with("/v1beta/cachedContents")
+        assert json_get(parse_req_json(sent[4]), "cachedContent").as_str() == .Some("cachedContents/c1")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "Ai.Negotiate splits no_cache_key and no_cache_retention independently" {
+    // 1. Rejecting prompt_cache_retention strips only prompt_cache_retention while keeping prompt_cache_key.
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 400, body: r#"{"error":{"message":"property 'prompt_cache_retention' is unsupported"}}"# },
+            SeqReply { status: 200, body: r#"{"model":"ret-m","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok1"}}]}"# },
+            SeqReply { status: 200, body: r#"{"model":"ret-m","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok2"}}]}"# },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let m = aiconnect.Model.new(.Compat, "ret-m")
+            .with_base_url("https://ret.local/v1")
+            .with_max_retries(0)
+            .build()?
+        let req = aiconnect.GenerateRequest.prompt("hi")
+            .with_prompt_cache_key("sys-v1")
+            .with_prompt_cache_retention("24h")
+        let r1 = aiconnect.generate_text(m, req)?
+        assert r1.attempts == 2u64
+        let r2 = aiconnect.generate_text(m, req)?
+        assert r2.attempts == 1u64
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3
+        let b1 = parse_req_json(sent[1])
+        assert json_get(b1, "prompt_cache_key").as_str() == .Some("sys-v1")
+        assert !json_has(b1, "prompt_cache_retention")
+        let b2 = parse_req_json(sent[2])
+        assert json_get(b2, "prompt_cache_key").as_str() == .Some("sys-v1")
+        assert !json_has(b2, "prompt_cache_retention")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+
+    // 2. Rejecting both fields in one error strips both.
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 400, body: r#"{"error":{"message":"unsupported parameters: prompt_cache_key, prompt_cache_retention"}}"# },
+            SeqReply { status: 200, body: r#"{"model":"both-m","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"# },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let m = aiconnect.Model.new(.Compat, "both-m")
+            .with_base_url("https://both.local/v1")
+            .with_max_retries(0)
+            .build()?
+        let req = aiconnect.GenerateRequest.prompt("hi")
+            .with_prompt_cache_key("sys-v1")
+            .with_prompt_cache_retention("24h")
+        let _ = aiconnect.generate_text(m, req)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        let b1 = parse_req_json(sent[1])
+        assert !json_has(b1, "prompt_cache_key")
+        assert !json_has(b1, "prompt_cache_retention")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "Compat and OpenRouter forward explicit reasoning_effort low and none even when caps.reasoning is false" {
+    provide {
+        http.Client.Stub(.empty()),
+        SeqHttp([
+            SeqReply { status: 200, body: r#"{"model":"custom-alias","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok1"}}]}"# },
+            SeqReply { status: 200, body: r#"{"model":"custom-alias","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok2"}}]}"# },
+            SeqReply { status: 200, body: r#"{"model":"vendor/or-alias","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok3"}}]}"# },
+            SeqReply { status: 200, body: r#"{"model":"gpt-4o-mini","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok4"}}]}"# },
+        ]),
+        std.sys.Clock.Fixed,
+        aiconnect.Ai.Live,
+    } {
+        let compat = aiconnect.Model.new(.Compat, "custom-alias")
+            .with_base_url("https://gw.local/v1")
+            .with_max_retries(0)
+            .build()?
+        let openrouter = aiconnect.Model.new(.OpenRouter, "vendor/or-alias")
+            .with_api_key("or-k")
+            .with_max_retries(0)
+            .build()?
+        let openai = aiconnect.Model.new(.OpenAI, "gpt-4o-mini")
+            .with_api_key("oa-k")
+            .with_max_retries(0)
+            .build()?
+        assert !compat.capabilities.reasoning
+        assert !openrouter.capabilities.reasoning
+        assert !openai.capabilities.reasoning
+
+        let _ = aiconnect.generate_text(compat, aiconnect.GenerateRequest.prompt("1").with_reasoning_effort("low").with_temperature(0.3))?
+        let _ = aiconnect.generate_text(compat, aiconnect.GenerateRequest.prompt("2").with_reasoning_effort("none").with_temperature(0.3))?
+        let _ = aiconnect.generate_text(openrouter, aiconnect.GenerateRequest.prompt("3").with_reasoning_effort("low").with_temperature(0.5))?
+        let _ = aiconnect.generate_text(openai, aiconnect.GenerateRequest.prompt("4").with_reasoning_effort("low").with_temperature(0.5))?
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 4
+        let b0 = parse_req_json(sent[0])
+        assert json_get(b0, "reasoning_effort").as_str() == .Some("low")
+        assert json_get(b0, "temperature").as_f64() == .Some(0.3)
+        let b1 = parse_req_json(sent[1])
+        assert json_get(b1, "reasoning_effort").as_str() == .Some("none")
+        assert json_get(b1, "temperature").as_f64() == .Some(0.3)
+        let b2 = parse_req_json(sent[2])
+        assert json_get(b2, "reasoning_effort").as_str() == .Some("low")
+        assert json_get(b2, "temperature").as_f64() == .Some(0.5)
+        // Native OpenAI non-reasoning model still gates active reasoning_effort on caps.reasoning.
+        let b3 = parse_req_json(sent[3])
+        assert !json_has(b3, "reasoning_effort")
+        assert json_get(b3, "temperature").as_f64() == .Some(0.5)
         assert http.ClientStubCtrl.open_body_count() == 0
     }
 }

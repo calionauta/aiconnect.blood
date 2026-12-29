@@ -14,6 +14,7 @@ pub fn chat_endpoint(base_url: str) -> str {
 pub struct EncodeOptions {
     pub stream: bool = false,
     pub omit_stream_options: bool = false,
+    pub provider: aiconnect.ProviderKind = .OpenAI,
 }
 
 /// Encode a `GenerateRequest` into an OpenAI Chat Completions JSON body.
@@ -103,8 +104,12 @@ pub fn encode_request_with_options(
     }
     let effort = req.reasoning_effort.trim()
     let effort_lower = aiconnect.lower_ascii(effort)
-    let explicit_none = effort_lower == "none" && !aiconnect.is_openai_reasoning_model(model)
-    if (caps.reasoning && aiconnect.is_active_reasoning_effort(effort)) || explicit_none {
+    let is_oa_reasoning = aiconnect.is_openai_reasoning_model(model)
+    let explicit_none = effort_lower == "none" && !is_oa_reasoning
+    let forward_compat = (opts.provider == .Compat || opts.provider == .OpenRouter)
+        && !effort.is_empty()
+        && !(effort_lower == "none" && is_oa_reasoning)
+    if (caps.reasoning && aiconnect.is_active_reasoning_effort(effort)) || explicit_none || forward_compat {
         w.field_str("reasoning_effort", if explicit_none { "none" } else { effort })
     }
     if !req.prompt_cache_key.trim().is_empty() {
