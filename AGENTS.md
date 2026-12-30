@@ -8,6 +8,8 @@ This is a Blood package (`package.blood` + `.blood` files) implementing a multi-
 - Run `blood check`, `blood test`, and `bandage --fail-on warn` after edits (both `blood` commands auto-sync disk).
 - Run `blood lint` on edited files and resolve warnings and applicable advice; keep touched functions within `bandage` complexity limits (`bandage complexity`). Never silence real findings with `blood-lint.json` allow lists or unjustified `bandage-ignore-next-line` comments.
 - Keep tests offline using `http.Client.Stub` so no test requires network access.
+- **Scope & stdlib first:** Check `blood guide packages`, `std.sig`, and `pkg.sig` before writing helpers — never duplicate official Blood primitives (`html`, `std.Redacted`, `std.enc`, `std.url`, `std.bytes` SIMD), and keep test-only or optional tooling in separate `pkg/*` workspace members (`test_deps`).
+- **Orthogonal, immediate-mode APIs:** Keep one primary verb per operation — let Blood carry the semantics (`mut buf`, defaulted `options = ...` with struct labels, `Vec.push`, `linear` frame tokens) instead of adding single-field wrappers, preset variants, or intermediate trees/buffers that force double passes.
 
 ## Testing Policy (Behavior, Red-Proofing & Anti-Theater)
 
@@ -39,7 +41,7 @@ This is a Blood package (`package.blood` + `.blood` files) implementing a multi-
 
 - Isolate temporary Blood-toolchain or `pkg/http` workarounds strictly in `src/compat_*.blood`; never leak them into `src/service.blood`, `src/client.blood`, or `src/transport.blood`.
 - Annotate every workaround with a `BLOOD_COMPAT_WORKAROUND(<version>)` header stating the upstream blocker, a caller kill-switch (if applicable), and the sunset condition.
-- On Blood toolchain upgrades, search for `BLOOD_COMPAT_WORKAROUND` and check whether `src/compat_stream_http.blood` (`HttpTransport`, Blood `0.0.26`) can collapse to a pass-through once upstream `anomalyco/blood` resolves the remaining `worker_violation` in `http:http.bound_server_turn` (`server/server.blood:620:38`, `Ticker.on_tick`) when `http.Client.Reactor` runs in threaded hosts and marks `http.Tls` (`tls_service.blood:95`) `shareable`.
+- On Blood toolchain upgrades, search for `BLOOD_COMPAT_WORKAROUND` and check whether `src/compat_stream_http.blood` (`HttpTransport`, Blood `0.0.28`) can collapse to a pass-through once upstream `anomalyco/blood` resolves the remaining `worker_violation` in `http:http.bound_server_turn` (`server/server.blood:620:38`, `Ticker.on_tick`) when `http.Client.Reactor` runs in threaded hosts and marks `http.Tls` (`tls_service.blood:95`) `shareable`.
 
 ## Language Convention
 

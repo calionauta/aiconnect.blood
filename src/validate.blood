@@ -236,12 +236,12 @@ priv fn ensure_tool_result_pairing(msgs: Vec<Message>) -> Vec<Message> {
         for c in 0..calls.len() {
             let tc = calls[c]
             if tc.id.is_empty() { continue }
-            let matched = false
-            for s in 0..seen_ids.len() {
+            let matched = for s in 0..seen_ids.len() {
                 if seen_ids[s] == tc.id {
-                    matched = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !matched {
                 orphans.push(.ToolResult {

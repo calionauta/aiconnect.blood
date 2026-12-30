@@ -1,9 +1,9 @@
-// BLOOD_COMPAT_WORKAROUND(0.0.26):
+// BLOOD_COMPAT_WORKAROUND(0.0.28):
 // Temporary `http.Client` wrapping layer providing zero-`fork` incremental SSE streaming for
 // cleartext `http://` URLs while delegating `https://` (and non-`http://`) URLs to the inner
 // `http.Client` (such as `http.ClientFetch`).
 //
-// Upstream `anomalyco/blood` 0.0.26 blockers requiring this layer:
+// Upstream `anomalyco/blood` 0.0.28 blockers requiring this layer:
 // 1. `http.Client.Reactor` still triggers 1 `worker_violation` refusal inside threaded hosts
 //    (`http:http.bound_server_turn` at `server/server.blood:620:38`: `Ticker.on_tick(ms)` reaching
 //    layer state `param 0` not `Portable` and `Shareable`, down from 44 refusals in 0.0.25).
@@ -503,7 +503,7 @@ priv fn transport_execute_all(
     out
 }
 
-/// Blood 0.0.26-compatible streaming `http.Client` wrapping layer backed by `http.HttpStream` for
+/// Blood 0.0.28-compatible streaming `http.Client` wrapping layer backed by `http.HttpStream` for
 /// cleartext `http://` URLs and delegating `https://` (or all calls when
 /// `!config.incremental_cleartext`) to the inner `http.Client`.
 pub layer HttpTransport(config: HttpTransportConfig): http.Client
