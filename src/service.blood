@@ -924,7 +924,7 @@ priv fn live_generate_once(
         body,
         model.provider,
         model.auth,
-        model.api_key,
+        model.api_key.expose(),
         headers,
         timeouts,
         retry_policy,
@@ -970,7 +970,7 @@ priv fn live_open_stream_once(
         body,
         model.provider,
         model.auth,
-        model.api_key,
+        model.api_key.expose(),
         headers,
         timeouts,
         retry_policy,
@@ -1533,6 +1533,56 @@ priv fn chain_handle_error(
     }
 }
 
+priv fn chain_generate(
+    chain_store: view std.sync.Shared<std.sync.Mutex<FallbackChainState>>,
+    backups: Vec<Model>,
+    model: Model,
+    req: GenerateRequest,
+) -> GenerateResponse needs { Ai, std.sys.Clock } fails { AiError } {
+    let errors: Vec<str> = []
+    let total = 1u64 + backups.len()
+    for idx in 0..total {
+        let .Some(att) = chain_prepare_attempt(chain_store, model, req, backups, idx, mut errors) else {
+            continue
+        }
+        match try Ai.generate(att.target, att.req) {
+            .Ok(resp) => {
+                chain_record_success(chain_store, att.key)
+                let out = move resp
+                if att.is_backup {
+                    out.used_fallback = true
+                }
+                return move out
+            }
+            .Err(err) => chain_handle_error(chain_store, att.key, att.label, err, mut errors)?
+        }
+    }
+    fail chain_exhausted_error(errors)
+}
+
+priv fn chain_open_stream(
+    chain_store: view std.sync.Shared<std.sync.Mutex<FallbackChainState>>,
+    backups: Vec<Model>,
+    model: Model,
+    req: GenerateRequest,
+) -> StreamHandle needs { Ai, std.sys.Clock } fails { AiError } {
+    let errors: Vec<str> = []
+    let total = 1u64 + backups.len()
+    for idx in 0..total {
+        let .Some(att) = chain_prepare_attempt(chain_store, model, req, backups, idx, mut errors) else {
+            continue
+        }
+        match open_stream_peeked(att.target, att.req, att.is_backup) {
+            .Ok(h) => {
+                chain_record_success(chain_store, att.key)
+                return move h
+            }
+            .Err(err) => chain_handle_error(chain_store, att.key, att.label, err, mut errors)?
+        }
+    }
+    fail chain_exhausted_error(errors)
+}
+
 /// Ordered multi-model failover middleware with independent per-target circuit breakers.
 /// Skips open circuits in 0ms and supports both unary generation and pre-first-token stream failover.
 pub layer Ai.FallbackChain(backups: Vec<Model>, cfg: CircuitBreakerConfig): Ai needs { Ai, std.sys.Clock } {
@@ -1540,49 +1590,37 @@ pub layer Ai.FallbackChain(backups: Vec<Model>, cfg: CircuitBreakerConfig): Ai n
     defer chain_state_shutdown(move chain_store)
 
     fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
-        let errors: Vec<str> = []
-        let total = 1u64 + backups.len()
-        for idx in 0..total {
-            let .Some(att) = chain_prepare_attempt(chain_store, model, req, backups, idx, mut errors) else {
-                continue
-            }
-            match try Ai.generate(att.target, att.req) {
-                .Ok(resp) => {
-                    chain_record_success(chain_store, att.key)
-                    let out = move resp
-                    if att.is_backup {
-                        out.used_fallback = true
-                    }
-                    return move out
-                }
-                .Err(err) => chain_handle_error(chain_store, att.key, att.label, err, mut errors)?
-            }
-        }
-        fail chain_exhausted_error(errors)
+        chain_generate(chain_store, backups, model, req)?
     }
-
     fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
-        let errors: Vec<str> = []
-        let total = 1u64 + backups.len()
-        for idx in 0..total {
-            let .Some(att) = chain_prepare_attempt(chain_store, model, req, backups, idx, mut errors) else {
-                continue
-            }
-            match open_stream_peeked(att.target, att.req, att.is_backup) {
-                .Ok(h) => {
-                    chain_record_success(chain_store, att.key)
-                    return move h
-                }
-                .Err(err) => chain_handle_error(chain_store, att.key, att.label, err, mut errors)?
-            }
-        }
-        fail chain_exhausted_error(errors)
+        chain_open_stream(chain_store, backups, model, req)?
     }
-
     fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
         next_event_with_pending(mut handle)?
     }
+    fn close_stream(move handle: StreamHandle) {
+        Ai.close_stream(move handle)
+    }
+}
 
+/// Ordered failover middleware enforcing at least one backup model via `std.NonEmptyVec<Model>`.
+pub layer Ai.FallbackNonEmpty(
+    move backups: std.NonEmptyVec<Model>,
+    cfg: CircuitBreakerConfig,
+): Ai needs { Ai, std.sys.Clock } {
+    let backup_list: Vec<Model> = std.NonEmptyVec.into_vec(move backups)
+    let chain_store: std.sync.Shared<std.sync.Mutex<FallbackChainState>> = chain_state_new(cfg)
+    defer chain_state_shutdown(move chain_store)
+
+    fn generate(model: Model, req: GenerateRequest) -> GenerateResponse fails { AiError } {
+        chain_generate(chain_store, backup_list, model, req)?
+    }
+    fn open_stream(model: Model, req: GenerateRequest) -> StreamHandle fails { AiError } {
+        chain_open_stream(chain_store, backup_list, model, req)?
+    }
+    fn next_event(mut handle: StreamHandle) -> Option<StreamEvent> fails { AiError } {
+        next_event_with_pending(mut handle)?
+    }
     fn close_stream(move handle: StreamHandle) {
         Ai.close_stream(move handle)
     }

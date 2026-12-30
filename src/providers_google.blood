@@ -79,7 +79,7 @@ pub fn create_cached_content(
         url,
         body,
         .Google,
-        model.api_key,
+        model.api_key.expose(),
         model.default_headers,
         timeouts,
         model.max_retries,
@@ -130,7 +130,7 @@ pub fn delete_cached_content(
         idle_ms: total_ms,
     }
     let req = http.ClientRequest.delete(url).with_timeout(timeout)
-    let key = model.api_key.trim()
+    let key = model.api_key.expose().trim()
     if !key.is_empty() {
         req = try { req.with_header("x-goog-api-key", key)? } catch {
             _ => fail aiconnect.AiError.MissingConfig { message: "invalid x-goog-api-key header" }

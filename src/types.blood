@@ -268,7 +268,7 @@ pub fn ProviderProfile.with_requires_api_key(move p: ProviderProfile, required: 
 }
 
 /// Configured provider + model target.
-@derive(Eq, Show)
+@derive(Show)
 pub struct Model {
     pub provider: ProviderKind,
     pub provider_id: str = "",
@@ -276,7 +276,7 @@ pub struct Model {
     pub auth: AuthScheme = .ProviderDefault,
     pub model: str,
     pub base_url: str = "",
-    pub api_key: str = "",
+    pub api_key: std.Redacted<str> = std.Redacted.new(""),
     pub timeout_ms: u64 = 75_000,
     pub headers_timeout_ms: u64 = 0,
     pub idle_timeout_ms: u64 = 0,
@@ -288,10 +288,49 @@ pub struct Model {
     pub capabilities: ModelCapabilities = ModelCapabilities {},
 }
 
+priv fn model_identity_eq(a: Model, b: Model) -> bool {
+    a.provider == b.provider
+        && a.provider_id == b.provider_id
+        && a.pricing_provider == b.pricing_provider
+        && a.auth == b.auth
+        && a.model == b.model
+        && a.base_url == b.base_url
+        && a.api_key.eq_str(b.api_key.expose())
+}
+
+priv fn model_runtime_eq(a: Model, b: Model) -> bool {
+    a.timeout_ms == b.timeout_ms
+        && a.headers_timeout_ms == b.headers_timeout_ms
+        && a.idle_timeout_ms == b.idle_timeout_ms
+        && a.total_deadline_ms == b.total_deadline_ms
+        && a.max_retries == b.max_retries
+        && a.retry_base_ms == b.retry_base_ms
+        && a.max_retry_ms == b.max_retry_ms
+        && a.default_headers == b.default_headers
+        && a.capabilities == b.capabilities
+}
+
+impl std.Eq for Model {
+    fn eq(a: Model, b: Model) -> bool {
+        model_identity_eq(a, b) && model_runtime_eq(a, b)
+    }
+}
+
+/// Expose the raw API key string only at immediate validation or auth-header boundaries.
+pub fn Model.api_key_str(m: Model) -> view str from { m } {
+    m.api_key.expose()
+}
+
 /// Fluent builder for constructing a validated `Model` without touching `std.sys.Env`.
-@derive(Eq, Show)
+@derive(Show)
 pub struct ModelBuilder {
     priv inner: Model,
+}
+
+impl std.Eq for ModelBuilder {
+    fn eq(a: ModelBuilder, b: ModelBuilder) -> bool {
+        a.inner == b.inner
+    }
 }
 
 pub fn Model.new(provider: ProviderKind, model: str) -> ModelBuilder {
@@ -322,7 +361,7 @@ pub fn ModelBuilder.with_auth(move b: ModelBuilder, auth: AuthScheme) -> ModelBu
 }
 
 pub fn ModelBuilder.with_api_key(move b: ModelBuilder, api_key: str) -> ModelBuilder {
-    b.inner.api_key = api_key.trim().clone()
+    b.inner.api_key = std.Redacted.new(api_key.trim().clone())
     move b
 }
 
@@ -415,7 +454,7 @@ priv fn build_profile_model(
         auth: profile.auth,
         model: trimmed_model.clone(),
         base_url: base_url.trim().clone(),
-        api_key: trimmed_key,
+        api_key: std.Redacted.new(trimmed_key),
         default_headers: profile.default_headers.clone(),
         capabilities: ModelCapabilities.for_model(profile.wire, trimmed_model),
     }
@@ -459,7 +498,7 @@ priv fn model_from_env_provider(provider: ProviderKind, model: str) -> Model nee
         provider,
         model: trimmed_model.clone(),
         base_url,
-        api_key: key,
+        api_key: std.Redacted.new(key),
         capabilities: ModelCapabilities.for_model(provider, trimmed_model),
     }
     validate_model(m)?
@@ -523,7 +562,7 @@ pub fn Model.with_auth(move m: Model, auth: AuthScheme) -> Model {
 }
 
 pub fn Model.with_api_key(move m: Model, api_key: str) -> Model {
-    m.api_key = api_key.trim().clone()
+    m.api_key = std.Redacted.new(api_key.trim().clone())
     move m
 }
 
@@ -1357,11 +1396,11 @@ pub struct DecisionQuestion {
 }
 
 /// Provider configuration for semantic decision triage.
-@derive(Eq, Show)
+@derive(Show)
 pub struct DecisionConfig {
     pub protocol: DecisionProtocol = .GeminiDecisions,
     pub base_url: str = "",
-    pub api_key: str = "",
+    pub api_key: std.Redacted<str> = std.Redacted.new(""),
     pub model: str = "",
     pub timeout_ms: u64 = 6_000,
     pub max_retries: u64 = 1,
@@ -1373,6 +1412,37 @@ pub struct DecisionConfig {
     pub reasoning_effort: str = "",
     pub instructions_override: str = "",
     pub system_override: str = "",
+}
+
+priv fn decision_cfg_core_eq(a: DecisionConfig, b: DecisionConfig) -> bool {
+    a.protocol == b.protocol
+        && a.base_url == b.base_url
+        && a.api_key.eq_str(b.api_key.expose())
+        && a.model == b.model
+        && a.timeout_ms == b.timeout_ms
+        && a.max_retries == b.max_retries
+        && a.retry_base_ms == b.retry_base_ms
+}
+
+priv fn decision_cfg_opt_eq(a: DecisionConfig, b: DecisionConfig) -> bool {
+    a.max_retry_ms == b.max_retry_ms
+        && a.max_tokens == b.max_tokens
+        && a.fallback_on_decode_error == b.fallback_on_decode_error
+        && a.prompt_cache_key == b.prompt_cache_key
+        && a.reasoning_effort == b.reasoning_effort
+        && a.instructions_override == b.instructions_override
+        && a.system_override == b.system_override
+}
+
+impl std.Eq for DecisionConfig {
+    fn eq(a: DecisionConfig, b: DecisionConfig) -> bool {
+        decision_cfg_core_eq(a, b) && decision_cfg_opt_eq(a, b)
+    }
+}
+
+pub fn DecisionConfig.with_api_key(move c: DecisionConfig, api_key: str) -> DecisionConfig {
+    c.api_key = std.Redacted.new(api_key.trim().clone())
+    move c
 }
 
 /// Normalized decision triage output.

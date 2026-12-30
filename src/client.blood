@@ -629,7 +629,7 @@ priv fn call_decision_counted(
         body,
         provider_hint,
         .ProviderDefault,
-        cfg.api_key,
+        cfg.api_key.expose(),
         [],
         timeouts,
         retry_policy,
