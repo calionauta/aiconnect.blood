@@ -230,7 +230,7 @@ pub fn breaker_is_open_raw(
 }
 
 /// Shareable circuit breaker handle wrapping `Shared<Mutex<CircuitBreakerState>>`.
-/// Because `std.sync.Shared` is linear in Blood 0.0.25, Blood enforces `linear_not_consumed`
+/// Because `std.sync.Shared` is linear in Blood 0.0.28, Blood enforces `linear_not_consumed`
 /// on values of this type (and structs containing it); call `release(move cb)` via `defer`.
 /// Use `share(cb)` to pass a temporary handle to `decide_with_shared_breakers` without moving the owner.
 pub struct SharedCircuitBreaker {

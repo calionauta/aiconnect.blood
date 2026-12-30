@@ -8,7 +8,7 @@ pub fn validate_model(m: Model) -> () fails { AiError } {
     if m.provider == .Compat && m.base_url.trim().is_empty() {
         fail AiError.MissingConfig { message: "base_url is required for compat provider" }
     }
-    if ProviderKind.requires_api_key(m.provider) && m.auth != .None && m.api_key.trim().is_empty() {
+    if ProviderKind.requires_api_key(m.provider) && m.auth != .None && m.api_key.expose().trim().is_empty() {
         let pname = ProviderKind.as_str(m.provider)
         fail AiError.MissingConfig { message: "api_key is required for provider '$pname'" }
     }

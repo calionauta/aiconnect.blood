@@ -1115,25 +1115,25 @@ test "decide captures usage, cost, and request_id across protocols with header f
             },
         ]),
     } {
-        let oa = aiconnect.decide(aiconnect.DecisionConfig { protocol: .OpenAIJson, base_url: "https://oa.test/v1", api_key: "k" }, .None, "{}", qs)?
+        let oa = aiconnect.decide(aiconnect.DecisionConfig { protocol: .OpenAIJson, base_url: "https://oa.test/v1", api_key: std.Redacted.new("k") }, .None, "{}", qs)?
         assert oa.request_id == "dec-oa-1"
         assert oa.usage.total_tokens == 120u64
         assert oa.cost == .Some(aiconnect.Cost.reported(1_000_000u64))
         assert aiconnect.PriceCatalog.estimate_decision(cat, oa) == .Some(aiconnect.Cost.reported(1_000_000u64))
 
-        let gem = aiconnect.decide(aiconnect.DecisionConfig { protocol: .GeminiDecisions, base_url: "https://g.test/v1beta", api_key: "k" }, .None, "{}", qs)?
+        let gem = aiconnect.decide(aiconnect.DecisionConfig { protocol: .GeminiDecisions, base_url: "https://g.test/v1beta", api_key: std.Redacted.new("k") }, .None, "{}", qs)?
         assert gem.request_id == "dec-gem-1"
         assert gem.usage.reasoning_tokens == 15u64
         assert gem.cost is .None
         // Google adds thoughtsTokenCount: 50*2 + (10+15)*4 = 200 -> 200_000 nano-USD
         assert aiconnect.PriceCatalog.estimate_decision(cat, gem) == .Some(aiconnect.Cost.estimated(200_000u64))
 
-        let s1 = aiconnect.decide(aiconnect.DecisionConfig { protocol: .SystemOne, base_url: "https://s1.test/v1", api_key: "k" }, .None, "{}", qs)?
+        let s1 = aiconnect.decide(aiconnect.DecisionConfig { protocol: .SystemOne, base_url: "https://s1.test/v1", api_key: std.Redacted.new("k") }, .None, "{}", qs)?
         assert s1.request_id == "one-hdr-win"
         assert s1.usage.input_tokens == 30u64
         assert s1.cost == .Some(aiconnect.Cost.reported(1_100_000u64))
 
-        let sj = aiconnect.decide(aiconnect.DecisionConfig { protocol: .SimpleJev, base_url: "https://sj.test/v1", api_key: "k" }, .None, "{}", qs)?
+        let sj = aiconnect.decide(aiconnect.DecisionConfig { protocol: .SimpleJev, base_url: "https://sj.test/v1", api_key: std.Redacted.new("k") }, .None, "{}", qs)?
         assert sj.request_id == "one-d-2"
         assert sj.cost == .Some(aiconnect.Cost.reported(2_200_000u64))
         assert http.ClientStubCtrl.open_body_count() == 0

@@ -263,18 +263,18 @@ test "Model.from_env resolves keys, aliases, base urls, and OpenRouter nested sl
         let oa = aiconnect.Model.from_env("openai/gpt-4o-mini")?
         assert oa.provider == .OpenAI
         assert oa.model == "gpt-4o-mini"
-        assert oa.api_key == "sk-oa"
+        assert oa.api_key.eq_str("sk-oa")
         assert oa.base_url == "https://proxy.openai.test/v1"
 
         let router = aiconnect.Model.from_env("openrouter/openai/gpt-4o-mini")?
         assert router.provider == .OpenRouter
         assert router.model == "openai/gpt-4o-mini"
-        assert router.api_key == "or-key"
+        assert router.api_key.eq_str("or-key")
 
         let gem = aiconnect.Model.from_env("google/gemini-2.5-flash")?
         assert gem.provider == .Google
         assert gem.model == "gemini-2.5-flash"
-        assert gem.api_key == "gg-alias-key"
+        assert gem.api_key.eq_str("gg-alias-key")
 
         let ol = aiconnect.Model.ollama("qwen3:8b")?
         assert ol.provider == .Ollama
@@ -1410,7 +1410,7 @@ test "decide covers all 5 protocols end-to-end, OpenAIJson overrides, probabilit
         let cfg = aiconnect.DecisionConfig {
             protocol: .OpenAIJson,
             base_url: "https://api.openai.com",
-            api_key: "sk-oa",
+            api_key: std.Redacted.new("sk-oa"),
         }
         let res = aiconnect.decide(cfg, .None, "{\"speech\":\"test\"}", qs)?
         assert res.prob("direct_risk") == 0.0
@@ -1468,7 +1468,7 @@ test "decide covers all 5 protocols end-to-end, OpenAIJson overrides, probabilit
         let primary = aiconnect.DecisionConfig {
             protocol: .GeminiDecisions,
             base_url: "https://generativelanguage.googleapis.com",
-            api_key: "gk",
+            api_key: std.Redacted.new("gk"),
             model: "gemini-decision-2",
         }
         let res = aiconnect.decide(primary, .None, "{\"speech\":\"test\"}", qs)?
@@ -1574,7 +1574,7 @@ test "gemini-decisions uses bearer auth for non-google gateways and x-goog-api-k
         let gw_cfg = aiconnect.DecisionConfig {
             protocol: .GeminiDecisions,
             base_url: "https://new-api.example/v1beta",
-            api_key: "sk-gw-123",
+            api_key: std.Redacted.new("sk-gw-123"),
             model: "gemini-decision-2",
         }
         let gw_res = aiconnect.decide(gw_cfg, .None, "{\"speech\":\"test\"}", qs)?
@@ -1583,7 +1583,7 @@ test "gemini-decisions uses bearer auth for non-google gateways and x-goog-api-k
         let google_cfg = aiconnect.DecisionConfig {
             protocol: .GeminiDecisions,
             base_url: "https://generativelanguage.googleapis.com",
-            api_key: "AIza-test",
+            api_key: std.Redacted.new("AIza-test"),
             model: "gemini-decision-2",
         }
         let google_res = aiconnect.decide(google_cfg, .None, "{\"speech\":\"test\"}", qs)?
@@ -4789,4 +4789,62 @@ test "DeepSeek Compat disables strict json_schema and falls back to json_object 
         assert http.ClientStubCtrl.open_body_count() == 0
     }
 }
+
+test "Model and DecisionConfig api_key stay redacted in Show and JSON" {
+    let secret = "sk-super-secret-token-998877"
+    let m1 = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key(secret).build()?
+    let m2 = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key(secret).build()?
+    let m3 = aiconnect.Model.new(.OpenAI, "gpt-4o-mini").with_api_key("sk-different").build()?
+    assert m1 == m2
+    assert m1 != m3
+    assert m1.api_key.eq_str(secret)
+    assert m1.api_key_str() == secret
+
+    let shown_m = ""
+    std.Show.show(m1, mut shown_m)
+    assert !shown_m.contains(secret)
+
+    let cfg = aiconnect.DecisionConfig { protocol: .OpenAIJson, base_url: "https://oa.test/v1" }
+        .with_api_key(secret)
+    let shown_cfg = ""
+    std.Show.show(cfg, mut shown_cfg)
+    assert !shown_cfg.contains(secret)
+    assert cfg.api_key.eq_str(secret)
+
+    let encoded_key = std.json.encode<std.Redacted<str>>(m1.api_key)
+    assert !encoded_key.contains(secret)
+}
+
+test "SharedCircuitBreaker boxes and unboxes via linear std.Box.into_inner" {
+    let cb = aiconnect.SharedCircuitBreaker.new(aiconnect.CircuitBreakerConfig {
+        failure_threshold: 1u64,
+        open_duration_ms: 5_000u64,
+    })
+    let boxed = std.Box.new<aiconnect.SharedCircuitBreaker>(move cb)
+    assert !std.Box.is_empty(boxed)
+    let unboxed = std.Box.into_inner(move boxed)
+    defer aiconnect.SharedCircuitBreaker.release(move unboxed)
+    assert aiconnect.SharedCircuitBreaker.allow(unboxed, 1_000u64)
+    aiconnect.SharedCircuitBreaker.record_failure(unboxed, 1_000u64)
+    assert aiconnect.SharedCircuitBreaker.is_open(unboxed, 2_000u64)
+}
+
+test "Ai.FallbackNonEmpty enforces at least one backup via std.NonEmptyVec" {
+    let primary = aiconnect.Model.new(.OpenAI, "primary-m").with_api_key("k1").build()?
+    let backup = aiconnect.Model.new(.Anthropic, "backup-m").with_api_key("k2").build()?
+    let backups = std.NonEmptyVec.one<aiconnect.Model>(move backup)
+    provide {
+        std.sys.Clock.Test,
+        aiconnect.Ai.Stub([
+            .Err(aiconnect.AiError.ProviderUnavailable { message: "overloaded" }),
+            .Text("recovered"),
+        ]),
+        aiconnect.Ai.FallbackNonEmpty(move backups, aiconnect.CircuitBreakerConfig {}),
+    } {
+        let resp = aiconnect.generate_text(primary, aiconnect.GenerateRequest.prompt("ping"))?
+        assert resp.text == "recovered"
+        assert resp.used_fallback
+    }
+}
+
 
