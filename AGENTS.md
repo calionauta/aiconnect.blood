@@ -41,7 +41,7 @@ This is a Blood package (`package.blood` + `.blood` files) implementing a multi-
 
 - Isolate temporary Blood-toolchain or `pkg/http` workarounds strictly in `src/compat_*.blood`; never leak them into `src/service.blood`, `src/client.blood`, or `src/transport.blood`.
 - Annotate every workaround with a `BLOOD_COMPAT_WORKAROUND(<version>)` header stating the upstream blocker, a caller kill-switch (if applicable), and the sunset condition.
-- On Blood toolchain upgrades, search for `BLOOD_COMPAT_WORKAROUND` and check whether `src/compat_stream_http.blood` (`HttpTransport`, Blood `0.0.28`) can collapse to a pass-through once upstream `anomalyco/blood` resolves the remaining `worker_violation` in `http:http.bound_server_turn` (`server/server.blood:620:38`, `Ticker.on_tick`) when `http.Client.Reactor` runs in threaded hosts and marks `http.Tls` (`tls_service.blood:95`) `shareable`.
+- On Blood toolchain upgrades, search for `BLOOD_COMPAT_WORKAROUND` and check whether `src/compat_stream_http.blood` (`HttpTransport`, Blood `0.0.30`) can collapse to a pass-through once upstream `anomalyco/blood` resolves the remaining `worker_violation` in `http:http.bound_server_turn` (`server/server.blood:620:38`, `Ticker.on_tick`) when `http.Client.Reactor` runs in threaded hosts and marks `http.Tls` (`tls_service.blood:95`) `shareable`.
 
 ## Language Convention
 

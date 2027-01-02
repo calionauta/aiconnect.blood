@@ -1,7 +1,7 @@
 Package {
     name: "aiconnect"
-    version: "0.8.0"
-    toolchain: "0.0.28"
+    version: "0.8.1"
+    toolchain: "0.0.30"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
